@@ -5,9 +5,8 @@ via git, catching any events the filesystem watcher may have missed.
 """
 
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from githelper.common.constants import RECONCILIATION_INTERVAL_SECONDS
 from githelper.diagnostics.logger import get_logger
@@ -17,13 +16,13 @@ logger = get_logger(__name__)
 
 class ReconciliationPoller:
     """Periodically triggers re-evaluation of repository state."""
-    
+
     def __init__(self, on_poll: Callable[[list[Path]], None]):
         self.on_poll = on_poll
         self._interval = RECONCILIATION_INTERVAL_SECONDS
         self._repositories: set[Path] = set()
         self._lock = threading.Lock()
-        
+
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -31,7 +30,7 @@ class ReconciliationPoller:
         """Start the background polling thread."""
         if self._thread is not None and self._thread.is_alive():
             return
-            
+
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_loop, name="ReconciliationPoller", daemon=True)
         self._thread.start()
@@ -56,10 +55,10 @@ class ReconciliationPoller:
             # Wait for interval, but check stop event frequently
             if self._stop_event.wait(timeout=self._interval):
                 break
-                
+
             with self._lock:
                 repos_to_poll = list(self._repositories)
-                
+
             if repos_to_poll:
                 logger.debug(f"Running reconciliation poll for {len(repos_to_poll)} repos")
                 try:

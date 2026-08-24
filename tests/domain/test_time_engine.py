@@ -1,9 +1,9 @@
 """Tests for the Time Engine."""
 
 from datetime import datetime, timedelta
-import pytest
-from githelper.domain.models import ReminderSensitivity
+
 from githelper.domain import time_engine
+from githelper.domain.models import ReminderSensitivity
 
 
 class TestTimeEngine:
@@ -14,7 +14,7 @@ class TestTimeEngine:
         now = datetime(2026, 7, 13, 10, 0, 0)
         # Commit was 10 minutes ago
         last_commit = now - timedelta(minutes=10)
-        
+
         decision = time_engine.evaluate(
             now=now,
             last_commit_time=last_commit,
@@ -32,7 +32,7 @@ class TestTimeEngine:
         now = datetime(2026, 7, 13, 10, 0, 0)
         # Commit was 50 minutes ago
         last_commit = now - timedelta(minutes=50)
-        
+
         decision = time_engine.evaluate(
             now=now,
             last_commit_time=last_commit,
@@ -49,7 +49,7 @@ class TestTimeEngine:
         now = datetime(2026, 7, 13, 10, 0, 0)
         last_commit = now - timedelta(minutes=60)
         snooze_until = now + timedelta(minutes=10)
-        
+
         decision = time_engine.evaluate(
             now=now,
             last_commit_time=last_commit,
@@ -67,7 +67,7 @@ class TestTimeEngine:
         last_commit = now - timedelta(minutes=60)
         # Reminder was dismissed 5 minutes ago
         last_reminder = now - timedelta(minutes=5)
-        
+
         decision = time_engine.evaluate(
             now=now,
             last_commit_time=last_commit,
@@ -85,7 +85,7 @@ class TestTimeEngine:
         # 11:00 PM
         now = datetime(2026, 7, 13, 23, 0, 0)
         last_commit = now - timedelta(minutes=120)
-        
+
         decision = time_engine.evaluate(
             now=now,
             last_commit_time=last_commit,

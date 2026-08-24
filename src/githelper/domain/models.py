@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from datetime import datetime
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -72,14 +74,64 @@ class FileChangeType(enum.Enum):
 
 
 class PopupPosition(enum.Enum):
-    """Screen corner for popup placement (Doc 06 Â§4.6)."""
+    """Screen corner for popup placement (Doc 06 §4.6)."""
 
     TOP_RIGHT = "top_right"
     BOTTOM_RIGHT = "bottom_right"
 
 
+class ThemeMode(enum.Enum):
+    """Theme appearance options."""
+
+    SYSTEM = "system"
+    LIGHT = "light"
+    DARK = "dark"
+
+
+@dataclass(frozen=True)
+class RemoteInfo:
+    """Parsed remote repository information."""
+
+    provider: str = ""
+    owner: str = ""
+    repository: str = ""
+    url: str = ""
+    is_github: bool = False
+
+    @property
+    def display_name(self) -> str:
+        """Return owner/repo display string."""
+        if self.owner and self.repository:
+            return f"{self.owner}/{self.repository}"
+        return self.url or "No remote configured"
+
+
+@dataclass(frozen=True)
+class PreflightCheckResult:
+    """Result of safety preflight before commit & push."""
+
+    is_valid_repo: bool = True
+    branch: str = "main"
+    remote_url: str = ""
+    remote_owner_repo: str = ""
+    is_github: bool = True
+    auth_available: bool = True
+    auth_method: str = ""
+    files_modified: int = 0
+    files_added: int = 0
+    files_deleted: int = 0
+    has_conflicts: bool = False
+    in_rebase_or_merge: bool = False
+    in_progress_op_name: str = ""
+    unpushed_count: int = 0
+    sensitive_warnings: tuple[str, ...] = ()
+    large_file_warnings: tuple[str, ...] = ()
+    is_ready: bool = True
+    blocker_reason: str = ""
+
+
 # ---------------------------------------------------------------------------
-# Data Contracts â€” Change Detection
+# Data Contracts — Change Detection
 # ---------------------------------------------------------------------------
 
 
@@ -275,28 +327,46 @@ class CommitRecord:
 
 @dataclass
 class AppSettings:
-    """All user-configurable settings (Doc 06 Â§6).
+    """All user-configurable settings.
 
     Mutable because the user changes settings at runtime.
-    Defaults match the 'Balanced' preset.
+    Defaults match a balanced, safe setup.
     """
 
-    # General tab (Doc 06 Â§6.2)
+    # General (Doc 06 §6.2 & Final UX requirements)
     start_at_login: bool = True
+    start_minimized: bool = True
+    show_notifications: bool = True
+    confirm_commit_push: bool = True
+    warn_risky_operations: bool = True
     show_tray_status_dot: bool = True
     popup_position: PopupPosition = PopupPosition.BOTTOM_RIGHT
     show_metrics_in_popup: bool = True
 
-    # Reminders tab (Doc 06 Â§6.4)
+    # GitHub Connection
+    github_username: str = ""
+    github_auth_method: str = ""
+    github_token: str = ""
+
+    # Reminders
+    enable_smart_reminders: bool = True
+    enable_shutdown_reminders: bool = True
+    enable_battery_reminders: bool = True
+    enable_recovery_notifications: bool = True
     reminder_sensitivity: ReminderSensitivity = ReminderSensitivity.BALANCED
     quiet_hours_enabled: bool = False
     quiet_hours_start: str = "20:00"  # 24h format HH:MM.
     quiet_hours_end: str = "08:00"
     pause_in_fullscreen: bool = True
 
-    # Recovery tab (Doc 06 Â§6.5)
+    # Recovery
+    enable_crash_recovery: bool = True
+    enable_recovery_snapshots: bool = True
     snapshot_retention_days: int = 7
     snapshot_storage_path: str = ""  # Empty = default location.
+
+    # Appearance
+    theme_mode: ThemeMode = ThemeMode.SYSTEM
 
     # Runtime state (not user-configured, but persisted)
     monitoring_paused: bool = False

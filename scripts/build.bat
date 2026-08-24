@@ -1,6 +1,19 @@
 @echo off
-REM GitHelper Build Script
-REM Requires: pip install pyinstaller
-echo Building GitHelper...
-pyinstaller --name GitHelper --windowed --icon resources/icons/githelper.ico --add-data "resources;resources" src/githelper/__main__.py
-echo Build complete. Output in dist/GitHelper/
+REM GitHelper Standalone Packaging Build Script
+echo ===================================================
+echo Building GitHelper Standalone Executable (Windows)
+echo ===================================================
+
+pyinstaller --clean --noconfirm GitHelper.spec
+
+if %ERRORLEVEL% EQU 0 (
+    echo.
+    echo ===================================================
+    echo Build Succeeded!
+    echo Output directory: dist\GitHelper\
+    echo Executable: dist\GitHelper\GitHelper.exe
+    echo ===================================================
+) else (
+    echo.
+    echo [ERROR] PyInstaller build failed with error code %ERRORLEVEL%.
+)

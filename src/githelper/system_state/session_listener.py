@@ -4,9 +4,11 @@ Platform-agnostic coordinator for shutdown, restart, and sleep signal detection.
 Delegates to platform-specific adapters. Emits generic signals to the Orchestrator.
 """
 
+import contextlib
 import os
-from typing import Callable
-from PySide6.QtCore import QCoreApplication
+from collections.abc import Callable
+
+from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication
 
 
 class SessionListener:
@@ -14,11 +16,11 @@ class SessionListener:
 
     def __init__(self, app: QCoreApplication):
         self._app = app
-        self._filter = None
+        self._filter: QAbstractNativeEventFilter | None = None
         self._on_shutdown_callbacks: list[Callable[[], None]] = []
         self._on_sleep_callbacks: list[Callable[[], None]] = []
         self._on_resume_callbacks: list[Callable[[], None]] = []
-        
+
         # In PySide6, aboutToQuit is a reliable backstop if the OS signals fail.
         self._app.aboutToQuit.connect(self._handle_shutdown)
 
@@ -56,21 +58,15 @@ class SessionListener:
 
     def _handle_shutdown(self) -> None:
         for cb in self._on_shutdown_callbacks:
-            try:
+            with contextlib.suppress(Exception):
                 cb()
-            except Exception:
-                pass
 
     def _handle_sleep(self) -> None:
         for cb in self._on_sleep_callbacks:
-            try:
+            with contextlib.suppress(Exception):
                 cb()
-            except Exception:
-                pass
 
     def _handle_resume(self) -> None:
         for cb in self._on_resume_callbacks:
-            try:
+            with contextlib.suppress(Exception):
                 cb()
-            except Exception:
-                pass

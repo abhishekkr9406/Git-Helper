@@ -4,22 +4,22 @@ Combines filesystem watcher and reconciliation poller signals into change-state
 summaries emitted to the Application Layer.
 """
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
+from githelper.diagnostics.logger import get_logger
 from githelper.domain.models import ChangeStateSummary
 from githelper.git_integration import git_client
 from githelper.git_integration.errors import GitError
 from githelper.monitor.filesystem_watcher import FilesystemWatcher
 from githelper.monitor.reconciliation_poller import ReconciliationPoller
-from githelper.diagnostics.logger import get_logger
 
 logger = get_logger(__name__)
 
 
 class RepositoryMonitor:
     """Coordinates filesystem watching and polling for a set of repositories."""
-    
+
     def __init__(self, on_state_changed: Callable[[Path, ChangeStateSummary], None]):
         """
         Args:
@@ -27,10 +27,10 @@ class RepositoryMonitor:
                               Takes the repo path and its new ChangeStateSummary.
         """
         self.on_state_changed = on_state_changed
-        
+
         self._watcher = FilesystemWatcher(on_repo_changed=self._handle_repo_event)
         self._poller = ReconciliationPoller(on_poll=self._handle_poll_event)
-        
+
         self._monitored_repos: set[Path] = set()
         self._is_running = False
 
@@ -52,22 +52,22 @@ class RepositoryMonitor:
 
     def update_repositories(self, repos: list[Path]) -> None:
         """Update the set of monitored repositories.
-        
+
         Adds new repositories to the watcher and removes removed ones.
         """
         new_set = set(repos)
-        
+
         # Remove old
         for repo in self._monitored_repos - new_set:
             self._watcher.unwatch_repository(repo)
-            
+
         # Add new
         for repo in new_set - self._monitored_repos:
             self._watcher.watch_repository(repo)
-            
+
         self._monitored_repos = new_set
         self._poller.update_repositories(repos)
-        
+
         # Trigger an initial check for all new repos to get baseline state
         for repo in new_set:
             self._evaluate_repo(repo)

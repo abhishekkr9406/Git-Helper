@@ -33,11 +33,11 @@ class GitConflictError(GitError):
 
 class GitCommandFailedError(GitError):
     """Raised when a git subprocess returns a non-zero exit code unexpectedly.
-    
+
     Contains the stdout, stderr, and exit code for logging/diagnostics,
     but these should generally not be shown to the user directly unless necessary.
     """
-    
+
     def __init__(self, command: str, exit_code: int, stdout: str, stderr: str):
         super().__init__(f"Git command failed (exit code {exit_code}): {command}")
         self.command = command

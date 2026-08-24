@@ -4,10 +4,10 @@ Wraps the watchdog library (the only module permitted to import it).
 Detects file changes in watched repositories via OS-native filesystem events.
 """
 
+import os
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -29,12 +29,12 @@ _WATCHED_EXTENSIONS = {
 
 class _RepoEventHandler(FileSystemEventHandler):
     """Handles watchdog events for a specific repository."""
-    
+
     def __init__(self, repo_path: Path, on_change: Callable[[Path], None]):
         super().__init__()
         self.repo_path = repo_path
         self.on_change = on_change
-        
+
         # Debounce logic: multiple file events usually happen in a burst.
         # We only want to trigger `on_change` (which runs `git status`) once per burst.
         self._lock = threading.Lock()
@@ -59,18 +59,15 @@ class _RepoEventHandler(FileSystemEventHandler):
         """Check if the event is relevant to us."""
         if event.is_directory:
             return False
-            
-        path_str = event.src_path.replace('\\', '/')
-        
+
+        path_str = os.fsdecode(event.src_path).replace("\\", "/")
+
         # Ignore changes inside .git directory
         if "/.git/" in path_str or path_str.endswith("/.git"):
             return False
-            
+
         # Ignore changes in virtual environments, node_modules, build output
-        if any(x in path_str for x in ["/node_modules/", "/.venv/", "/venv/", "/__pycache__/", "/build/", "/dist/"]):
-            return False
-            
-        return True
+        return not any(x in path_str for x in ["/node_modules/", "/.venv/", "/venv/", "/__pycache__/", "/build/", "/dist/"])
 
     def on_any_event(self, event: FileSystemEvent) -> None:
         """Catch-all for any file system event."""
@@ -80,7 +77,7 @@ class _RepoEventHandler(FileSystemEventHandler):
 
 class FilesystemWatcher:
     """Watches repositories for file changes."""
-    
+
     def __init__(self, on_repo_changed: Callable[[Path], None]):
         """
         Args:
@@ -110,11 +107,11 @@ class FilesystemWatcher:
         """Start watching a repository."""
         if path in self._watches:
             return
-            
+
         if not path.is_dir():
             logger.warning(f"Cannot watch {path}: Not a directory.")
             return
-            
+
         handler = _RepoEventHandler(path, self.on_repo_changed)
         try:
             # Recursive=True watches the whole tree.
@@ -130,7 +127,7 @@ class FilesystemWatcher:
         watch = self._watches.pop(path, None)
         if watch:
             try:
-                self._observer.unschedule(watch)
+                self._observer.unschedule(watch)  # type: ignore[arg-type]
                 logger.info(f"Stopped watching repository: {path}")
             except Exception as e:
                 logger.error(f"Failed to unwatch {path}: {e}")

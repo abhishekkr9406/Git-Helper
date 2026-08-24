@@ -4,8 +4,8 @@ Handles startup recovery detection, restore, and discard. Surfaces snapshot
 availability to the Application Layer.
 """
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from githelper.diagnostics.logger import get_logger
 from githelper.domain.models import ChangeStateSummary, SnapshotMetadata
@@ -34,7 +34,7 @@ class SnapshotManager:
         """
         self._store = state_store
         self.on_recovery_needed = on_recovery_needed
-        
+
         self._storage = SnapshotStorage()
         self._rolling_service = RollingSnapshotService(
             get_repo_state=get_repo_state,
@@ -47,7 +47,7 @@ class SnapshotManager:
         """Start the snapshot manager."""
         if self._is_running:
             return
-            
+
         self._rolling_service.start()
         self._is_running = True
         logger.info("SnapshotManager started.")
@@ -65,28 +65,28 @@ class SnapshotManager:
 
     def perform_startup_check(self) -> None:
         """Check if we need to recover snapshots due to an unclean shutdown.
-        
+
         Per Architecture (DR-001): If clean_shutdown was False, and snapshots exist,
         we prompt the user for recovery.
         """
         was_clean = self._store.get_clean_shutdown_flag()
-        
+
         # Reset the flag immediately since we are now running
         self._store.set_clean_shutdown_flag(False)
-        
+
         if was_clean:
             # Clean shutdown means we can safely discard old snapshots
             self._cleanup_all_snapshots()
             return
-            
+
         # Unclean shutdown: check for snapshots
         snapshots = self._store.load_all_snapshot_metadata()
         if not snapshots:
             logger.info("Unclean shutdown detected, but no snapshots available.")
             return
-            
+
         logger.warning(f"Unclean shutdown detected. Found {len(snapshots)} snapshots.")
-        
+
         # For each snapshot, ask the UI to prompt the user
         for meta in snapshots:
             zip_path = self._storage.storage_dir / f"{meta.snapshot_id}.zip"
@@ -102,7 +102,7 @@ class SnapshotManager:
         if not meta:
             logger.error(f"Cannot restore: Snapshot metadata not found for {snapshot_id}")
             return
-            
+
         try:
             zip_path = self._storage.storage_dir / f"{snapshot_id}.zip"
             self._storage.restore_snapshot(zip_path, meta.repo_path)
@@ -118,11 +118,17 @@ class SnapshotManager:
             zip_path = self._storage.storage_dir / f"{snapshot_id}.zip"
             self._storage.delete_snapshot(zip_path)
             self._store.delete_snapshot_metadata(snapshot_id)
-            
+
     def mark_clean_shutdown(self) -> None:
         """Mark the shutdown as clean and discard all snapshots."""
         self._cleanup_all_snapshots()
         self._store.set_clean_shutdown_flag(True)
+
+    def cleanup_expired_snapshots(self) -> int:
+        """Clean up snapshots and return count cleaned."""
+        snapshots = self._store.load_all_snapshot_metadata()
+        self._cleanup_all_snapshots()
+        return len(snapshots)
 
     def _cleanup_all_snapshots(self) -> None:
         """Discard all snapshots and their metadata."""
@@ -131,7 +137,7 @@ class SnapshotManager:
             zip_path = self._storage.storage_dir / f"{meta.snapshot_id}.zip"
             self._storage.delete_snapshot(zip_path)
             self._store.delete_snapshot_metadata(meta.snapshot_id)
-            
+
         # Cleanup any orphaned zip files just in case
         self._storage.cleanup_old_snapshots(set())
 
@@ -142,5 +148,5 @@ class SnapshotManager:
         for snap in existing_snaps:
             if snap.repo_path == metadata.repo_path:
                 self.discard_snapshot(snap.snapshot_id)
-                
+
         self._store.save_snapshot_metadata(metadata)

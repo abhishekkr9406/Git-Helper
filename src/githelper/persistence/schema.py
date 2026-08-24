@@ -9,9 +9,10 @@ This module defines the SQLite tables and initialization logic.
 
 from __future__ import annotations
 
-import sqlite3
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+if TYPE_CHECKING:
+    import sqlite3
 
 # Current schema version. Increment this when making schema changes that require migration.
 SCHEMA_VERSION: Final[int] = 1
@@ -106,7 +107,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         # Check version and migrate
         cursor = conn.execute("SELECT version FROM schema_version LIMIT 1")
         row = cursor.fetchone()
-        
+
         if row is None:
             # Fresh database
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
@@ -120,6 +121,6 @@ def _run_migrations(conn: sqlite3.Connection, current_version: int) -> None:
     """Run schema migrations from current_version to SCHEMA_VERSION."""
     # Add migration steps here as schema evolves in the future.
     # e.g. if current_version == 1: ...
-    
+
     with conn:
         conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))

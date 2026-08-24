@@ -52,7 +52,7 @@ select = [
     "TCH",  # flake8-type-checking
     "RUF",  # ruff-specific
 ]
-ignore = ["E501"]  # line length handled by black
+ignore = ["E501", "RUF001", "RUF002", "RUF003", "N802", "N803"]  # line length handled by black, Qt overrides & UI symbols
 
 [tool.mypy]
 python_version = "3.12"

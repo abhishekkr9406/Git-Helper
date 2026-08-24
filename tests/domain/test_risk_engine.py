@@ -1,8 +1,7 @@
 """Tests for the Risk Engine."""
 
-import pytest
-from githelper.domain.models import ChangeStateSummary, ReminderSensitivity, RiskLevel
 from githelper.domain import risk_engine
+from githelper.domain.models import ChangeStateSummary, ReminderSensitivity, RiskLevel
 
 
 class TestRiskEngine:
@@ -51,7 +50,7 @@ class TestRiskEngine:
         # 6 files > 5 (low), 60 lines > 50 (low), but neither hit high (10, 150).
         # Score should be > 0.0 and <= 0.7
         assert assessment.level in (RiskLevel.LOW, RiskLevel.MEDIUM)
-        
+
         high_state = ChangeStateSummary(
             files_changed=11,
             lines_added=160,
@@ -82,7 +81,7 @@ class TestRiskEngine:
             is_clean=False
         )
         assessment_no_code = risk_engine.evaluate(state, ReminderSensitivity.BALANCED)
-        
+
         state_with_code = ChangeStateSummary(
             files_changed=5,
             lines_added=50,
@@ -90,7 +89,7 @@ class TestRiskEngine:
             is_clean=False
         )
         assessment_with_code = risk_engine.evaluate(state_with_code, ReminderSensitivity.BALANCED)
-        
+
         assert assessment_with_code.score > assessment_no_code.score
         assert "source code files modified" in assessment_with_code.contributing_factors
 

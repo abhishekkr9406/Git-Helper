@@ -6,9 +6,9 @@ when uncommitted work exists. The load-bearing mechanism for the REC-002 recover
 
 import threading
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
 from githelper.common.constants import SNAPSHOT_INTERVAL_SECONDS
 from githelper.diagnostics.logger import get_logger
@@ -35,11 +35,11 @@ class RollingSnapshotService:
         self.get_repo_state = get_repo_state
         self.create_snapshot_func = create_snapshot_func
         self.on_snapshot_created = on_snapshot_created
-        
+
         self._interval = SNAPSHOT_INTERVAL_SECONDS
         self._monitored_repos: set[Path] = set()
         self._lock = threading.Lock()
-        
+
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -47,7 +47,7 @@ class RollingSnapshotService:
         """Start the background rolling snapshot thread."""
         if self._thread is not None and self._thread.is_alive():
             return
-            
+
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_loop, name="RollingSnapshot", daemon=True)
         self._thread.start()
@@ -72,10 +72,10 @@ class RollingSnapshotService:
             # Wait for interval
             if self._stop_event.wait(timeout=self._interval):
                 break
-                
+
             with self._lock:
                 repos_to_check = list(self._monitored_repos)
-                
+
             for repo in repos_to_check:
                 self._evaluate_and_snapshot(repo)
 
@@ -85,20 +85,20 @@ class RollingSnapshotService:
             state = self.get_repo_state(repo_path)
             if state is None or state.is_clean:
                 return
-                
+
             snapshot_id = str(uuid.uuid4())
-            zip_path = self.create_snapshot_func(repo_path, snapshot_id)
-            
+            self.create_snapshot_func(repo_path, snapshot_id)
+
             metadata = SnapshotMetadata(
                 snapshot_id=snapshot_id,
                 repo_path=repo_path,
-                captured_at=datetime.now(timezone.utc),
+                captured_at=datetime.now(UTC),
                 files_changed=state.files_changed
             )
-            
+
             # Notify manager to save metadata
             self.on_snapshot_created(metadata)
             logger.info(f"Created rolling snapshot for {repo_path}")
-            
+
         except Exception as e:
             logger.error(f"Failed to create rolling snapshot for {repo_path}: {e}")

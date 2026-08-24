@@ -1,13 +1,11 @@
 """Tests for the Reminder Scheduler."""
 
-import pytest
+from githelper.domain import reminder_scheduler
 from githelper.domain.models import (
-    ReminderSensitivity,
     RiskAssessment,
     RiskLevel,
     TimeDecision,
 )
-from githelper.domain import reminder_scheduler
 
 
 class TestReminderScheduler:
@@ -27,9 +25,9 @@ class TestReminderScheduler:
             minutes_since_last_commit=60.0,
             reason="~60 min of work since last commit"
         )
-        
+
         decision = reminder_scheduler.evaluate(risk, time_dec)
-        
+
         assert decision.should_show
         assert "5 files changed" in decision.reason_text
         assert "~120 lines changed" in decision.reason_text
@@ -49,9 +47,9 @@ class TestReminderScheduler:
             minutes_since_last_commit=120.0,
             reason="~2 hrs of work since last commit"
         )
-        
+
         decision = reminder_scheduler.evaluate(risk, time_dec)
-        
+
         assert not decision.should_show
         assert decision.reason_text == "Risk too low (LOW)."
 
@@ -69,9 +67,9 @@ class TestReminderScheduler:
             minutes_since_last_commit=120.0,
             reason="Snoozed"
         )
-        
+
         decision = reminder_scheduler.evaluate(risk, time_dec)
-        
+
         assert not decision.should_show
         assert decision.reason_text == "Time gate blocked: Snoozed."
 
@@ -89,8 +87,8 @@ class TestReminderScheduler:
             minutes_since_last_commit=10.0,
             reason="Too soon after last commit"
         )
-        
+
         decision = reminder_scheduler.evaluate(risk, time_dec)
-        
+
         assert not decision.should_show
         assert decision.reason_text == "No meaningful uncommitted work."
