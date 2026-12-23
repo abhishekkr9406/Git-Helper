@@ -274,6 +274,15 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
     if "conflict" in stderr_lower or "unmerged" in stderr_lower or "could not apply" in stderr_lower:
         raise GitConflictError(f"Merge conflict detected: {stderr}")
 
+    if "without `workflow` scope" in stderr_lower or (
+        "refusing to allow" in stderr_lower and "workflow" in stderr_lower
+    ):
+        raise GitAuthError(
+            "Your GitHub token does not have the `workflow` permission required to push "
+            "`.github/workflows/` files. Reconnect GitHub using a token with "
+            "`repo`, `workflow`, and `read:user` scopes."
+        )
+
     if any(
         phrase in stderr_lower
         for phrase in [
@@ -322,9 +331,27 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
     if any(
         phrase in stderr_lower
         for phrase in [
+            "gh013",
+            "repository rule",
+            "secret scanning",
+            "push declined",
+            "pre-receive hook declined",
+            "file size limit",
+        ]
+    ):
+        raise GitCommandFailedError(
+            command=safe_cmd,
+            exit_code=result.returncode,
+            stdout=stdout,
+            stderr=f"GitHub rejected the push due to repository policy or hook rules: {stderr}",
+        )
+
+    if any(
+        phrase in stderr_lower
+        for phrase in [
             "non-fast-forward",
             "fetch first",
-            "failed to push some refs",
+            "updates were rejected",
             "remote contains work that you do not have",
         ]
     ):

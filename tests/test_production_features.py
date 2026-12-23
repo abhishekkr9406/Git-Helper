@@ -525,7 +525,10 @@ def test_one_click_connect_github_dialog_and_url(tmp_path: Path) -> None:
     from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
 
     _ = QApplication.instance() or QApplication([])
-    expected_url = "https://github.com/settings/tokens/new?description=GitHelper&scopes=repo,read:user"
+    expected_url = (
+        "https://github.com/settings/tokens/new"
+        "?description=GitHelper&scopes=repo,workflow,read:user"
+    )
     assert get_token_creation_url() == expected_url
 
     store = StateStore(tmp_path / "connect.db")
@@ -1187,5 +1190,45 @@ def test_source_tree_has_zero_dangerous_constructs_or_personal_paths() -> None:
                 assert node.func.id not in ("eval", "exec"), (
                     f"Disallowed call {node.func.id}() found in {py_file}"
                 )
+
+
+def test_workflow_scope_and_non_fast_forward_push_error_classification() -> None:
+    """Missing workflow scope raises GitAuthError (not GitNonFastForwardError) on push rejection."""
+    from githelper.git_integration.git_client import (
+        GitAuthError,
+        GitCommandFailedError,
+        GitNonFastForwardError,
+    )
+
+    workflow_stderr = (
+        "To https://github.com/example-user/example-repo.git\n"
+        " ! [remote rejected] main -> main (refusing to allow a Personal Access Token "
+        "to create or update workflow `.github/workflows/release.yml` without `workflow` scope)\n"
+        "error: failed to push some refs to 'https://github.com/example-user/example-repo.git'\n"
+    )
+    res_wf = MagicMock(returncode=1, stdout="", stderr=workflow_stderr)
+    with pytest.raises(GitAuthError) as exc_wf:
+        git_client._handle_git_error(res_wf, "git push")
+    assert "workflow" in str(exc_wf.value).lower()
+    assert not isinstance(exc_wf.value, GitNonFastForwardError)
+
+    hook_stderr = (
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.\n"
+        "error: failed to push some refs to 'https://github.com/example-user/example-repo.git'\n"
+    )
+    res_hook = MagicMock(returncode=1, stdout="", stderr=hook_stderr)
+    with pytest.raises(GitCommandFailedError) as exc_hook:
+        git_client._handle_git_error(res_hook, "git push")
+    assert not isinstance(exc_hook.value, GitNonFastForwardError)
+
+    nff_stderr = (
+        " ! [rejected] main -> main (non-fast-forward)\n"
+        "error: failed to push some refs to 'https://github.com/example-user/example-repo.git'\n"
+        "hint: Updates were rejected because the tip of your current branch is behind\n"
+    )
+    res_nff = MagicMock(returncode=1, stdout="", stderr=nff_stderr)
+    with pytest.raises(GitNonFastForwardError):
+        git_client._handle_git_error(res_nff, "git push")
+
 
 

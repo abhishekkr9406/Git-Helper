@@ -39,7 +39,7 @@ logger = get_logger(__name__)
 # Direct 1-click GitHub PAT creation URL with pre-filled description and minimal scopes
 GITHUB_TOKEN_CREATION_URL = (
     "https://github.com/settings/tokens/new"
-    "?description=GitHelper&scopes=repo,read:user"
+    "?description=GitHelper&scopes=repo,workflow,read:user"
 )
 
 GITHUB_API_USER_URL = "https://api.github.com/user"

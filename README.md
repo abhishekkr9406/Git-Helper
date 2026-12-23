@@ -69,7 +69,7 @@ Visit the **[Latest GitHub Release](https://github.com/abhishekkr9406/Git-Helper
 ## Quick Start (2-Minute Guide)
 
 1. **Launch GitHelper** from the Start Menu or Desktop shortcut.
-2. **Connect GitHub:** Click the circular **Account icon** at the top-right → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page (`repo,read:user`)—click **Generate token**, copy it, paste it into GitHelper, and click **Connect**.
+2. **Connect GitHub:** Click the circular **Account icon** at the top-right → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page (`repo,workflow,read:user`)—click **Generate token**, copy it, paste it into GitHelper, and click **Connect**.
 3. **Add a Project Folder:** Click **+ Add Folder** and pick any local folder or Git repository.
 4. **Select Files & Save:** Review checked items in **Files to Save**, enter a short message (plus optional tag like `v1.0.0`), and click **Commit & Push**.
 

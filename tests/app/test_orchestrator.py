@@ -98,3 +98,38 @@ class TestOrchestrator:
             orchestrator.shutdown()
             mock_mark.assert_called_once()
             assert orchestrator._is_shutting_down is True
+
+    def test_unclean_shutdown_recovery_emits_and_opens_dialog(
+        self, orchestrator: Orchestrator, tmp_path: Path
+    ) -> None:
+        """Verify unclean shutdown with existing snapshot triggers recovery_detected without TypeError."""
+        import zipfile
+        from datetime import UTC, datetime
+
+        from githelper.domain.models import SnapshotMetadata
+        from githelper.ui.dialogs.snapshot_recovery_dialog import SnapshotRecoveryDialog
+
+        repo_dir = tmp_path / "crashed_repo"
+        repo_dir.mkdir()
+        snap_id = "snap-crash-001"
+        zip_path = orchestrator.snapshot_manager._storage.storage_dir / f"{snap_id}.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("notes.txt", "unsaved work")
+
+        meta = SnapshotMetadata(
+            snapshot_id=snap_id,
+            repo_path=repo_dir,
+            captured_at=datetime.now(UTC),
+            files_changed=1,
+            files=[],
+        )
+        orchestrator.state_store.save_snapshot_metadata(meta)
+        orchestrator.state_store.set_clean_shutdown_flag(False)
+
+        with patch.object(SnapshotRecoveryDialog, "exec", return_value=0) as mock_exec:
+            orchestrator.snapshot_manager.perform_startup_check()
+            qapp_inst = QApplication.instance()
+            if qapp_inst is not None:
+                qapp_inst.processEvents()
+            mock_exec.assert_called_once()
+

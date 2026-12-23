@@ -487,15 +487,22 @@ class Orchestrator(QObject):
 
     def _handle_recovery_detected(self, metadata: SnapshotMetadata) -> None:
         """Slot for SnapshotManager detecting recovery is needed."""
-        self.event_bus.recovery_detected.emit(metadata.repo_path, metadata)
+        self.event_bus.recovery_detected.emit(metadata)
 
-    def _show_recovery_dialog(self, repo_path: Path, metadata: SnapshotMetadata) -> None:
+    def _show_recovery_dialog(self, metadata: SnapshotMetadata) -> None:
         """Display recovery dialog."""
-        dialog = SnapshotRecoveryDialog(metadata=metadata)
+        parent = (
+            self._main_window
+            if self._main_window is not None and self._main_window.isVisible()
+            else None
+        )
+        dialog = SnapshotRecoveryDialog(metadata=metadata, parent=parent)
         dialog.restore_requested.connect(lambda sid, _rp: self.snapshot_manager.restore_snapshot(sid))
         dialog.export_requested.connect(self.snapshot_manager.export_snapshot)
         dialog.discard_requested.connect(lambda sid: self.snapshot_manager.discard_snapshot(sid))
         dialog.exec()
+        if self._main_window:
+            self._main_window.reload_data()
 
     def check_recovery(self) -> None:
         """Manually trigger recovery check."""
