@@ -53,7 +53,15 @@ class _RepoEventHandler(FileSystemEventHandler):
             if self._timer:
                 self._timer.cancel()
             self._timer = threading.Timer(self._debounce_seconds, self._trigger)
+            self._timer.daemon = True
             self._timer.start()
+
+    def cancel(self) -> None:
+        """Cancel any pending debounce timer."""
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
 
     def _is_relevant(self, event: FileSystemEvent) -> bool:
         """Check if the event is relevant to us."""
@@ -86,6 +94,7 @@ class FilesystemWatcher:
         self.on_repo_changed = on_repo_changed
         self._observer = Observer()
         self._watches: dict[Path, object] = {}
+        self._handlers: dict[Path, _RepoEventHandler] = {}
         self._is_running = False
 
     def start(self) -> None:
@@ -97,6 +106,8 @@ class FilesystemWatcher:
 
     def stop(self) -> None:
         """Stop the observer thread and join it."""
+        for handler in self._handlers.values():
+            handler.cancel()
         if self._is_running:
             self._observer.stop()
             self._observer.join()
@@ -118,12 +129,16 @@ class FilesystemWatcher:
             # watchdog handles the underlying OS limitations (ReadDirectoryChangesW).
             watch = self._observer.schedule(handler, str(path), recursive=True)
             self._watches[path] = watch
+            self._handlers[path] = handler
             logger.info(f"Started watching repository: {path}")
         except Exception as e:
             logger.error(f"Failed to watch {path}: {e}")
 
     def unwatch_repository(self, path: Path) -> None:
         """Stop watching a repository."""
+        handler = self._handlers.pop(path, None)
+        if handler:
+            handler.cancel()
         watch = self._watches.pop(path, None)
         if watch:
             try:

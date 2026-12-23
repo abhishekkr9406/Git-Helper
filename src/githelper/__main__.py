@@ -1,4 +1,6 @@
-"""Application entry point. Contains no logic - launches the app."""
+"""Application entry point. Configures logging and launches the app."""
+
+from __future__ import annotations
 
 import sys
 
@@ -6,7 +8,9 @@ import sys
 def main() -> int:
     """Launch GitHelper application."""
     from githelper.app.orchestrator import Orchestrator
+    from githelper.diagnostics.log_config import configure_logging
 
+    configure_logging()
     app = Orchestrator()
     return app.run(sys.argv)
 

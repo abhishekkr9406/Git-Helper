@@ -236,7 +236,7 @@ class GitHelperTrayIcon(QSystemTrayIcon):
 
         # Primary Commit & Push Action
         first_repo_path = self._repositories[0].path if self._repositories else None
-        commit_push_act = self._menu.addAction("Commit & Push...")
+        commit_push_act = self._menu.addAction("Commit && Push...")
         if first_repo_path:
             commit_push_act.triggered.connect(self._create_callback(self.trigger_commit_requested.emit, first_repo_path))
         else:
@@ -262,7 +262,7 @@ class GitHelperTrayIcon(QSystemTrayIcon):
             repos_menu = self._menu.addMenu("Watched Repositories")
             for repo in self._repositories:
                 r_submenu = repos_menu.addMenu(f"{repo.display_name} ({repo.status.value.title()})")
-                c_act = r_submenu.addAction("Commit & Push...")
+                c_act = r_submenu.addAction("Commit && Push...")
                 c_act.triggered.connect(self._create_callback(self.trigger_commit_requested.emit, repo.path))
                 p_act = r_submenu.addAction("Push Changes...")
                 p_act.triggered.connect(self._create_callback(self.push_requested.emit, repo.path))

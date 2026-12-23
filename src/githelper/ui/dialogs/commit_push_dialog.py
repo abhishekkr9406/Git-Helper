@@ -6,7 +6,7 @@ and push execution, and clear success/failure states with GitHub navigation (Doc
 
 from __future__ import annotations
 
-import webbrowser
+import contextlib
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QThread, Signal
@@ -24,8 +24,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from githelper.common.security import safe_open_external_url
+from githelper.diagnostics.log_config import redact_secrets
 from githelper.git_integration import git_client
-from githelper.git_integration.errors import GitError
+from githelper.git_integration.errors import (
+    GitAuthError,
+    GitError,
+    GitNonFastForwardError,
+    GitPermissionError,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,21 +44,29 @@ class CommitPushWorker(QObject):
     """Background worker thread for running git commit and push operations."""
 
     finished = Signal(bool, str, str)  # (success, commit_hash, error_message)
-    progress_status = Signal(str)      # status message
+    progress_status = Signal(str)  # status message
 
     def __init__(
         self,
         repo_path: Path,
         message: str,
         files: list[str] | None = None,
+        version_tag: str = "",
+        author_name: str = "",
+        author_email: str = "",
     ) -> None:
         super().__init__()
         self.repo_path = repo_path
         self.message = message
         self.files = files
+        self.version_tag = version_tag.strip()
+        self.author_name = author_name.strip()
+        self.author_email = author_email.strip()
+        self.last_error_type: str = ""
 
     def run(self) -> None:
         """Execute commit and push safely."""
+        self.last_error_type = ""
         try:
             self.progress_status.emit("Creating local commit...")
             commit_hash = git_client.commit(
@@ -59,35 +74,367 @@ class CommitPushWorker(QObject):
                 message=self.message,
                 files=self.files,
                 push_after=False,
+                author_name=self.author_name,
+                author_email=self.author_email,
             )
+
+            if self.version_tag:
+                self.progress_status.emit(f"Creating version tag {self.version_tag}...")
+                git_client.create_tag(
+                    self.repo_path,
+                    tag_name=self.version_tag,
+                    commit_hash=commit_hash,
+                    push_tag=False,
+                )
 
             self.progress_status.emit("Pushing to GitHub remote...")
             try:
                 git_client.push(self.repo_path)
+                if self.version_tag and git_client.has_remote(self.repo_path, "origin"):
+                    res = git_client._run_git(
+                        self.repo_path,
+                        ["push", "origin", self.version_tag],
+                        check_repo=True,
+                        timeout=30.0,
+                    )
+                    git_client._handle_git_error(res, f"git push origin {self.version_tag}")
                 self.finished.emit(True, commit_hash, "")
+            except GitNonFastForwardError as nff_err:
+                self.last_error_type = "non_fast_forward"
+                self.finished.emit(False, commit_hash, str(nff_err))
+            except GitPermissionError as perm_err:
+                self.last_error_type = "permission_denied"
+                self.finished.emit(False, commit_hash, str(perm_err))
+            except GitAuthError as auth_err:
+                self.last_error_type = "auth"
+                self.finished.emit(False, commit_hash, str(auth_err))
             except GitError as push_err:
                 # Local commit succeeded, push failed
+                self.last_error_type = "git_error"
                 self.finished.emit(False, commit_hash, str(push_err))
         except Exception as e:
+            self.last_error_type = "exception"
             self.finished.emit(False, "", str(e))
 
 
 class RetryPushWorker(QObject):
-    """Background worker for retrying push only (without creating new commit)."""
+    """Background worker for retrying push only (without creating a duplicate commit)."""
 
     finished = Signal(bool, str)  # (success, error_message)
 
     def __init__(self, repo_path: Path) -> None:
         super().__init__()
         self.repo_path = repo_path
+        self.last_error_type: str = ""
 
     def run(self) -> None:
-        """Retry git push."""
+        """Retry git push for existing local commits."""
+        self.last_error_type = ""
         try:
             git_client.push(self.repo_path)
             self.finished.emit(True, "")
+        except GitNonFastForwardError as nff_err:
+            self.last_error_type = "non_fast_forward"
+            self.finished.emit(False, str(nff_err))
+        except GitPermissionError as perm_err:
+            self.last_error_type = "permission_denied"
+            self.finished.emit(False, str(perm_err))
+        except GitAuthError as auth_err:
+            self.last_error_type = "auth"
+            self.finished.emit(False, str(auth_err))
         except Exception as e:
+            self.last_error_type = "git_error"
             self.finished.emit(False, str(e))
+
+
+class NonGitPushWorker(QObject):
+    """Background worker for staging and pushing non-Git source files via managed workspace."""
+
+    finished = Signal(bool, str, str)  # (success, commit_hash, error_message)
+    progress_status = Signal(str)
+
+    def __init__(
+        self,
+        source_path: Path,
+        selected_files: list[str],
+        remote_url: str,
+        message: str,
+        workspace_id: str = "",
+        branch: str = "main",
+        author_name: str = "",
+        author_email: str = "",
+    ) -> None:
+        super().__init__()
+        self.source_path = source_path
+        self.selected_files = selected_files
+        self.remote_url = remote_url
+        self.message = message
+        self.workspace_id = workspace_id
+        self.branch = branch
+        self.author_name = author_name.strip()
+        self.author_email = author_email.strip()
+
+    def run(self) -> None:
+        """Execute non-Git source staging and push."""
+        try:
+            self.progress_status.emit("Preparing staging workspace...")
+            from githelper.git_integration import workspace_service
+
+            self.progress_status.emit("Copying selected files & committing...")
+            ok, sha, err = workspace_service.stage_and_push_non_git_source(
+                source_path=self.source_path,
+                selected_relative_files=self.selected_files,
+                remote_url=self.remote_url,
+                commit_message=self.message,
+                workspace_id=self.workspace_id,
+                branch=self.branch,
+                author_name=self.author_name,
+                author_email=self.author_email,
+            )
+            self.finished.emit(ok, sha, err)
+        except Exception as e:
+            self.finished.emit(False, "", str(e))
+
+
+class UpdatePullWorker(QObject):
+    """Background worker for safely fetching and pulling (`--rebase --autostash`)."""
+
+    finished = Signal(bool, str)  # (success, message_or_error)
+
+    def __init__(self, repo_path: Path, remote: str = "origin", push_after: bool = False) -> None:
+        super().__init__()
+        self.repo_path = repo_path
+        self.remote = remote
+        self.push_after = push_after
+
+    def run(self) -> None:
+        try:
+            _ok, msg = git_client.pull_update(self.repo_path, remote=self.remote)
+            if self.push_after:
+                git_client.push(self.repo_path, remote=self.remote)
+                msg = f"{msg} Pushed pending commits to '{self.remote}'."
+            self.finished.emit(True, msg)
+        except Exception as exc:
+            self.finished.emit(False, str(exc))
+
+
+class ForkAndPushWorker(QObject):
+    """Forks an external GitHub repo, swaps `origin` -> `upstream`, sets new `origin`, and pushes."""
+
+    finished = Signal(bool, str, str, str)  # (success, fork_url, commit_sha, message_or_err)
+    progress_status = Signal(str)
+
+    def __init__(
+        self,
+        repo_path: Path,
+        github_service: GitHubService,
+        owner: str,
+        repo_name: str,
+        commit_message: str = "",
+        selected_files: list[str] | None = None,
+        version_tag: str = "",
+        author_name: str = "",
+        author_email: str = "",
+    ) -> None:
+        super().__init__()
+        self.repo_path = repo_path
+        self.github_service = github_service
+        self.owner = owner
+        self.repo_name = repo_name
+        self.commit_message = commit_message.strip()
+        self.selected_files = selected_files
+        self.version_tag = version_tag.strip()
+        self.author_name = author_name.strip()
+        self.author_email = author_email.strip()
+
+    def run(self) -> None:
+        sha = ""
+        try:
+            if self.commit_message and self.selected_files:
+                self.progress_status.emit("Creating local commit...")
+                sha = git_client.commit(
+                    self.repo_path,
+                    message=self.commit_message,
+                    files=self.selected_files,
+                    push_after=False,
+                    author_name=self.author_name,
+                    author_email=self.author_email,
+                )
+                if self.version_tag:
+                    git_client.create_tag(
+                        self.repo_path,
+                        tag_name=self.version_tag,
+                        commit_hash=sha,
+                        push_tag=False,
+                    )
+
+            self.progress_status.emit(f"Forking {self.owner}/{self.repo_name} to your GitHub account...")
+            ok, meta, err = self.github_service.fork_repository(self.owner, self.repo_name)
+            if not ok or meta is None or not meta.clone_url:
+                self.finished.emit(False, "", sha, err or "Failed to create fork on GitHub.")
+                return
+
+            self.progress_status.emit("Updating git remotes (origin -> upstream)...")
+            if git_client.has_remote(self.repo_path, "origin"):
+                if not git_client.has_remote(self.repo_path, "upstream"):
+                    git_client.rename_remote(self.repo_path, "origin", "upstream")
+                else:
+                    old_origin_url = git_client.get_remote_url(self.repo_path, "origin")
+                    if old_origin_url:
+                        git_client.set_or_add_remote(
+                            self.repo_path, old_origin_url, "upstream", allow_overwrite=True
+                        )
+            git_client.set_or_add_remote(self.repo_path, meta.clone_url, "origin", allow_overwrite=True)
+
+            self.progress_status.emit(f"Pushing to your fork ({meta.full_name})...")
+            git_client.push(self.repo_path, remote="origin")
+            if self.version_tag:
+                res = git_client._run_git(
+                    self.repo_path,
+                    ["push", "origin", self.version_tag],
+                    check_repo=True,
+                    timeout=30.0,
+                )
+                git_client._handle_git_error(res, f"git push origin {self.version_tag}")
+
+            self.finished.emit(
+                True,
+                meta.clone_url,
+                sha,
+                f"Forked to {meta.full_name} and pushed cleanly.",
+            )
+        except Exception as exc:
+            self.finished.emit(False, "", sha, str(exc))
+
+
+class SyncForkWorker(QObject):
+    """Syncs a forked repository with its parent via GitHub API and/or local upstream remote."""
+
+    finished = Signal(bool, str)  # (success, message)
+
+    def __init__(
+        self,
+        repo_path: Path,
+        github_service: GitHubService,
+        owner: str,
+        repo_name: str,
+        branch: str,
+    ) -> None:
+        super().__init__()
+        self.repo_path = repo_path
+        self.github_service = github_service
+        self.owner = owner
+        self.repo_name = repo_name
+        self.branch = branch
+
+    def run(self) -> None:
+        try:
+            api_msg = ""
+            if self.owner and self.repo_name:
+                ok_api, msg_api = self.github_service.sync_fork_upstream(
+                    self.owner, self.repo_name, self.branch
+                )
+                if ok_api:
+                    api_msg = msg_api
+                    _ok, pull_msg = git_client.pull_update(
+                        self.repo_path, remote="origin", branch=self.branch
+                    )
+                    self.finished.emit(True, f"{api_msg} ({pull_msg})")
+                    return
+
+            if git_client.has_remote(self.repo_path, "upstream"):
+                _ok, msg = git_client.sync_upstream_branch_locally(
+                    self.repo_path, branch=self.branch
+                )
+                self.finished.emit(True, msg)
+                return
+
+            self.finished.emit(False, api_msg or "Could not sync fork with upstream.")
+        except Exception as exc:
+            self.finished.emit(False, str(exc))
+
+
+class PublishRepoWorker(QObject):
+    """1-click Publish to GitHub: create GitHub repo -> git init (if needed) -> origin -> commit & push."""
+
+    finished = Signal(bool, str, str, str)  # (success, remote_url, commit_sha, message_or_err)
+    progress_status = Signal(str)
+
+    def __init__(
+        self,
+        repo_path: Path,
+        github_service: GitHubService,
+        repo_name: str,
+        private: bool,
+        description: str,
+        commit_message: str,
+        selected_files: list[str],
+        author_name: str = "",
+        author_email: str = "",
+    ) -> None:
+        super().__init__()
+        self.repo_path = repo_path
+        self.github_service = github_service
+        self.repo_name = repo_name.strip()
+        self.private = private
+        self.description = description.strip()
+        self.commit_message = commit_message.strip() or "Initial commit"
+        self.selected_files = selected_files
+        self.author_name = author_name.strip()
+        self.author_email = author_email.strip()
+
+    def run(self) -> None:
+        sha = ""
+        try:
+            self.progress_status.emit(f"Creating '{self.repo_name}' on GitHub...")
+            ok, summary, err = self.github_service.create_repository(
+                self.repo_name,
+                private=self.private,
+                description=self.description,
+            )
+            if not ok or summary is None:
+                self.finished.emit(False, "", "", err or "Could not create repository on GitHub.")
+                return
+
+            if not git_client.is_git_repository(self.repo_path):
+                self.progress_status.emit("Initializing local Git repository...")
+                git_client.initialize_repository(
+                    self.repo_path, default_branch="main", create_gitignore=True
+                )
+
+            git_client.set_or_add_remote(
+                self.repo_path, summary.clone_url, remote_name="origin", allow_overwrite=True
+            )
+
+            changes = git_client.get_changed_files(self.repo_path)
+            if changes:
+                self.progress_status.emit("Committing project files...")
+                files_to_stage = [fp for _, fp in changes if not self.selected_files or fp in self.selected_files]
+                if not files_to_stage:
+                    files_to_stage = [fp for _, fp in changes]
+                sha = git_client.commit(
+                    self.repo_path,
+                    message=self.commit_message,
+                    files=files_to_stage,
+                    push_after=False,
+                    author_name=self.author_name,
+                    author_email=self.author_email,
+                )
+
+            unpushed = git_client.get_unpushed_count(self.repo_path)
+            if sha or unpushed > 0:
+                self.progress_status.emit(f"Pushing to {summary.full_name}...")
+                git_client.push(self.repo_path, remote="origin")
+
+            self.finished.emit(
+                True,
+                summary.clone_url,
+                sha,
+                f"Published to {summary.full_name}.",
+            )
+        except Exception as exc:
+            self.finished.emit(False, "", sha, str(exc))
+
 
 
 class CommitPushDialog(QDialog):
@@ -101,16 +448,18 @@ class CommitPushDialog(QDialog):
         repo_path: Path,
         github_service: GitHubService | None = None,
         files: list[str] | None = None,
+        version_tag: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo_path = repo_path
         self._github_service = github_service
         self._files = files
+        self._initial_tag = version_tag
         self._created_commit_hash = ""
 
         self.setWindowTitle(f"Commit & Push — {repo_path.name}")
-        self.resize(580, 520)
+        self.resize(580, 560)
 
         self._thread: QThread | None = None
         self._worker: QObject | None = None
@@ -158,6 +507,16 @@ class CommitPushDialog(QDialog):
         self.message_input.setPlaceholderText("Describe the changes made...")
         self.message_input.textChanged.connect(self._validate_input)
         msg_layout.addWidget(self.message_input)
+
+        tag_row = QHBoxLayout()
+        tag_row.addWidget(QLabel("Optional Version Tag:", self))
+        self.tag_input = QLineEdit(self)
+        self.tag_input.setPlaceholderText("e.g. v1.0.0 or backup-2026-12-22 (optional)")
+        if self._initial_tag:
+            self.tag_input.setText(self._initial_tag)
+        tag_row.addWidget(self.tag_input, 1)
+        msg_layout.addLayout(tag_row)
+
         self.main_layout.addWidget(self._msg_group)
 
         # Safety Preflight Checks Group
@@ -186,7 +545,8 @@ class CommitPushDialog(QDialog):
 
         self.button_layout.addStretch()
 
-        self.commit_push_button = QPushButton("Commit & Push", self)
+        self.commit_push_button = QPushButton("Commit && Push", self)
+        self.commit_push_button.setObjectName("primaryButton")
         self.commit_push_button.setEnabled(False)
         self.commit_push_button.clicked.connect(self._start_commit_and_push)
         self.button_layout.addWidget(self.commit_push_button)
@@ -202,11 +562,14 @@ class CommitPushDialog(QDialog):
         remote_display = self._preflight.remote_owner_repo or self._preflight.remote_url or "No remote configured"
         self.remote_info_label.setText(f"<b>Destination:</b> <code>{remote_display} → {self._preflight.branch}</code>")
 
-        changes_txt = (
-            f"<b>Changes:</b> {self._preflight.files_modified} modified, "
-            f"{self._preflight.files_added} new, "
-            f"{self._preflight.files_deleted} deleted"
-        )
+        if self._files is not None:
+            changes_txt = f"<b>Selected:</b> {len(self._files)} file(s) chosen for commit"
+        else:
+            changes_txt = (
+                f"<b>Changes:</b> {self._preflight.files_modified} modified, "
+                f"{self._preflight.files_added} new, "
+                f"{self._preflight.files_deleted} deleted"
+            )
         if self._preflight.unpushed_count > 0:
             changes_txt += f" | <span style='color: #f59e0b;'>● {self._preflight.unpushed_count} unpushed commit(s)</span>"
         self.changes_info_label.setText(changes_txt)
@@ -241,7 +604,7 @@ class CommitPushDialog(QDialog):
 
         if self._preflight.large_file_warnings:
             files_str = ", ".join(self._preflight.large_file_warnings[:2])
-            add_check(f"Large file(s) (>10MB): <b>{files_str}</b>", False, warn=True)
+            add_check(f"Large file(s) (>50 MB): <b>{files_str}</b>", False, warn=True)
 
         if not self._preflight.is_ready:
             err_lbl = QLabel(
@@ -256,13 +619,8 @@ class CommitPushDialog(QDialog):
         """Enable or disable the commit button based on message and preflight."""
         has_msg = bool(self.message_input.text().strip())
         is_ready = getattr(self, "_preflight", None) and self._preflight.is_ready
-        has_changes = getattr(self, "_preflight", None) and (
-            self._preflight.files_modified > 0
-            or self._preflight.files_added > 0
-            or self._preflight.files_deleted > 0
-            or self._preflight.unpushed_count > 0
-        )
-        self.commit_push_button.setEnabled(bool(has_msg and is_ready and has_changes))
+        has_files = (self._files is None) or len(self._files) > 0
+        self.commit_push_button.setEnabled(bool(has_msg and is_ready and has_files))
 
     def _start_commit_and_push(self) -> None:
         """Launch background worker for commit and push."""
@@ -278,9 +636,25 @@ class CommitPushDialog(QDialog):
         self.status_label.setVisible(True)
         self.status_label.setText("Preparing commit...")
 
+        # Resolve GitHub identity fallback for commit author
+        author_name = ""
+        author_email = ""
+        if self._github_service is not None:
+            gh_status = self._github_service.get_connection_status()
+            if gh_status.is_connected and gh_status.username:
+                author_name = gh_status.username
+                author_email = f"{gh_status.username}@users.noreply.github.com"
+
         # Worker thread
         self._thread = QThread(self)
-        self._worker = CommitPushWorker(self.repo_path, message, files=self._files)
+        self._worker = CommitPushWorker(
+            self.repo_path,
+            message,
+            files=self._files,
+            version_tag=self.tag_input.text().strip(),
+            author_name=author_name,
+            author_email=author_email,
+        )
         self._worker.moveToThread(self._thread)
 
         self._thread.started.connect(self._worker.run)
@@ -320,7 +694,7 @@ class CommitPushDialog(QDialog):
         short_sha = commit_hash[:7] if commit_hash else "HEAD"
         self.status_label.setText(
             f"<b>Commit:</b> <code>{short_sha}</code><br>"
-            f"<b>Destination:</b> {self._preflight.remote_owner_repo} ({self._preflight.branch})<br><br>"
+            f"<b>Destination:</b> {self._preflight.remote_owner_repo or 'GitHub'} ({self._preflight.branch})<br><br>"
             "Your changes have been safely committed and pushed to GitHub."
         )
 
@@ -343,28 +717,55 @@ class CommitPushDialog(QDialog):
         self._msg_group.setVisible(False)
 
         short_sha = commit_hash[:7] if commit_hash else "HEAD"
+        safe_err = redact_secrets(error_msg)
         self.status_label.setText(
-            f"<span style='color: #22c55e;'>✓ Local commit created ({short_sha})</span><br>"
+            f"<span style='color: #22c55e;'>✓ Local commit created (<code>{short_sha}</code>)</span><br>"
             "<span style='color: #ef4444;'>✗ GitHub push failed</span><br><br>"
-            f"<b>Reason:</b><br><code>{error_msg}</code><br><br>"
+            f"<b>Reason:</b><br><code>{safe_err}</code><br><br>"
             "Your work is safely preserved in your local Git repository."
         )
 
         # Action Buttons
         self.commit_push_button.setText("Retry Push")
         self.commit_push_button.setEnabled(True)
-        self.commit_push_button.clicked.disconnect()
+        with contextlib.suppress(Exception):
+            self.commit_push_button.clicked.disconnect()
         self.commit_push_button.clicked.connect(self._retry_push)
 
         self.cancel_button.setText("Close")
         self.cancel_button.setEnabled(True)
 
-        # If auth error, show Reconnect GitHub button
-        if "auth" in error_msg.lower() or "permission" in error_msg.lower() or "denied" in error_msg.lower():
-            reconnect_btn = QPushButton("Reconnect GitHub", self)
-            reconnect_btn.setObjectName("secondaryButton")
-            reconnect_btn.clicked.connect(self.reconnect_github_requested.emit)
-            self.button_layout.insertWidget(0, reconnect_btn)
+        # Show Update / Pull & Retry if remote has newer commits
+        err_lower = error_msg.lower()
+        if "newer commits" in err_lower or "non-fast-forward" in err_lower or "pull" in err_lower:
+            pull_retry_btn = QPushButton("Update / Pull && Retry Push", self)
+            pull_retry_btn.setObjectName("secondaryButton")
+            pull_retry_btn.clicked.connect(self._update_and_retry_push)
+            self.button_layout.insertWidget(0, pull_retry_btn)
+
+        # Show Reconnect GitHub button on push failure
+        reconnect_btn = QPushButton("Reconnect GitHub", self)
+        reconnect_btn.setObjectName("secondaryButton")
+        reconnect_btn.clicked.connect(self._on_reconnect_clicked)
+        self.button_layout.insertWidget(0, reconnect_btn)
+
+    def _update_and_retry_push(self) -> None:
+        """Pull remote updates safely with rebase/autostash, then retry push."""
+        self.commit_push_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.status_label.setText("Pulling remote updates and retrying push...")
+
+        self._thread = QThread(self)
+        self._worker = UpdatePullWorker(self.repo_path, push_after=True)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.finished.connect(self._handle_retry_finished)
+        self._thread.start()
+
+    def _on_reconnect_clicked(self) -> None:
+        self.reconnect_github_requested.emit()
+        self.reject()
 
     def _show_commit_failure_view(self, error_msg: str) -> None:
         """Display commit failure error."""
@@ -407,5 +808,8 @@ class CommitPushDialog(QDialog):
         """Open web browser to commit on GitHub."""
         owner_repo = self._preflight.remote_owner_repo
         if owner_repo:
-            url = f"https://github.com/{owner_repo}/commit/{commit_hash}"
-            webbrowser.open(url)
+            if commit_hash:
+                url = f"https://github.com/{owner_repo}/commit/{commit_hash}"
+            else:
+                url = f"https://github.com/{owner_repo}"
+            safe_open_external_url(url)

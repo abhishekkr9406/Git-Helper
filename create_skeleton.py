@@ -1,6 +1,7 @@
 import os
+from pathlib import Path
 
-base_dir = r"D:\Project\Project\GitHelper"
+base_dir = str(Path(__file__).resolve().parent)
 src_dir = os.path.join(base_dir, "src", "githelper")
 test_dir = os.path.join(base_dir, "tests")
 

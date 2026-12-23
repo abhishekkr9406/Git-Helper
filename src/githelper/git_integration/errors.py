@@ -26,8 +26,28 @@ class GitAuthError(GitError):
     pass
 
 
+class GitPermissionError(GitAuthError):
+    """Raised when authenticated user lacks push/write access to target repository."""
+    pass
+
+
+class GitNonFastForwardError(GitError):
+    """Raised when remote contains commits not yet present locally."""
+    pass
+
+
 class GitConflictError(GitError):
     """Raised when an operation fails due to merge conflicts or unmerged paths."""
+    pass
+
+
+class GitNetworkError(GitError):
+    """Raised when a git operation fails due to network connectivity."""
+    pass
+
+
+class GitWorkingTreeChangedError(GitError):
+    """Raised when the repository changes between file selection and commit staging."""
     pass
 
 
@@ -44,3 +64,4 @@ class GitCommandFailedError(GitError):
         self.exit_code = exit_code
         self.stdout = stdout
         self.stderr = stderr
+

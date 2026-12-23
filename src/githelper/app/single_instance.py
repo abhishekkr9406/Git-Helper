@@ -7,6 +7,8 @@ the primary instance to activate/raise its main window and exits immediately (DR
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
@@ -22,32 +24,35 @@ class SingleInstanceManager(QObject):
 
     activation_requested = Signal()
 
-    def __init__(self, server_name: str = _SERVER_NAME) -> None:
+    def __init__(self, server_name: str | None = None) -> None:
         super().__init__()
-        self.server_name = server_name
+        self.server_name = server_name or os.environ.get("GITHELPER_IPC_SERVER", _SERVER_NAME)
         self._server: QLocalServer | None = None
 
-    def is_primary_instance(self) -> bool:
+    def is_primary_instance(self, activate_if_running: bool = True) -> bool:
         """Check if this process is the primary instance.
 
-        If another instance is already running, sends an activation signal to it
-        and returns False. Otherwise, binds the local server and returns True.
+        If another instance is already running, optionally sends an activation
+        signal to it and returns False. Otherwise, binds the local server and returns True.
         """
-        # Test connection to existing server
         socket = QLocalSocket(self)
         socket.connectToServer(self.server_name)
 
         if socket.waitForConnected(400):
-            logger.info("Existing GitHelper instance detected. Sending activation request.")
-            socket.write(b"ACTIVATE\n")
-            socket.flush()
-            socket.waitForBytesWritten(400)
+            if activate_if_running:
+                logger.info("Existing GitHelper instance detected. Sending activation request.")
+                socket.write(b"ACTIVATE\n")
+                socket.flush()
+                socket.waitForBytesWritten(400)
+            else:
+                logger.info("Existing GitHelper instance detected during silent launch; staying in tray.")
             socket.disconnectFromServer()
             return False
 
-        # No server listening, claim primary instance
+        # No server listening, claim primary instance restricted to the local Windows user only
         QLocalServer.removeServer(self.server_name)
         self._server = QLocalServer(self)
+        self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self._server.newConnection.connect(self._on_new_connection)
 
         if not self._server.listen(self.server_name):
@@ -68,14 +73,24 @@ class SingleInstanceManager(QObject):
             return
 
         client_socket.readyRead.connect(lambda: self._handle_client_data(client_socket))
+        client_socket.disconnected.connect(client_socket.deleteLater)
+        if client_socket.bytesAvailable() > 0:
+            self._handle_client_data(client_socket)
 
     def _handle_client_data(self, socket: QLocalSocket) -> None:
-        """Read data from client and trigger activation signal."""
-        data = bytes(socket.readAll().data()).decode("utf-8", errors="replace").strip()
-        if "ACTIVATE" in data:
+        """Accept strictly bounded fixed activation token and reject all other payloads."""
+        raw = bytes(socket.read(64).data())
+        has_extra = socket.bytesAvailable() > 0
+        socket.disconnectFromServer()
+        if has_extra:
+            logger.warning("Rejected oversized local IPC payload.")
+            return
+        data = raw.decode("utf-8", errors="replace").strip()
+        if data == "ACTIVATE":
             logger.info("Received activation request from secondary instance.")
             self.activation_requested.emit()
-        socket.disconnectFromServer()
+        elif data:
+            logger.warning("Ignored unexpected local IPC command.")
 
     def close(self) -> None:
         """Clean up the local server."""

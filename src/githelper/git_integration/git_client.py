@@ -7,14 +7,25 @@ output formats. No other module may invoke git directly (Architecture DR-007).
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from githelper.common.security import (
+    resolve_safe_subpath,
+    safe_extract_zip,
+    validate_git_commit_ish,
+    validate_git_ref_name,
+    validate_remote_name,
+)
+from githelper.diagnostics.log_config import redact_secrets
 from githelper.domain.models import (
     ChangeStateSummary,
     CommitRecord,
@@ -29,8 +40,12 @@ from githelper.git_integration.errors import (
     GitCommandFailedError,
     GitConflictError,
     GitError,
+    GitNetworkError,
+    GitNonFastForwardError,
     GitNotFoundError,
+    GitPermissionError,
     GitRepositoryError,
+    GitWorkingTreeChangedError,
 )
 
 # Optional timeout for standard git commands to prevent hanging processes.
@@ -39,17 +54,80 @@ _DEFAULT_TIMEOUT = 10.0
 _PUSH_TIMEOUT = 60.0
 
 
+DEFAULT_GITIGNORE_CONTENT = """# OS & Editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Secrets & Environment
+.env
+.env.*
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Web
+node_modules/
+
+# Build & Logs
+dist/
+build/
+logs/
+*.log
+"""
+
+
 def _get_git_path() -> str:
     """Find the git executable on PATH."""
     git_path = shutil.which("git")
     if not git_path:
-        raise GitNotFoundError("git executable not found on PATH. Is Git installed?")
+        raise GitNotFoundError(
+            "Git is not installed or not on PATH. Download Git from https://git-scm.com/download/win"
+        )
     return git_path
 
 
-def _get_subprocess_kwargs() -> dict[str, object]:
+def is_git_installed() -> tuple[bool, str]:
+    """Check whether git CLI is installed and runnable without flashing console windows."""
+    git_path = shutil.which("git")
+    if not git_path:
+        return False, "Git is not installed on this system."
+
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+
+    try:
+        res = subprocess.run(
+            [git_path, "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            **_get_subprocess_kwargs(),
+        )
+        if res.returncode == 0:
+            return True, (res.stdout or "git").strip()
+        return False, (res.stderr or "Git check failed").strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def _get_subprocess_kwargs() -> dict[str, Any]:
     """Return creationflags and startupinfo on Windows to suppress console windows."""
-    kwargs: dict[str, object] = {}
+    kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         startupinfo = subprocess.STARTUPINFO()
@@ -59,83 +137,206 @@ def _get_subprocess_kwargs() -> dict[str, object]:
     return kwargs
 
 
+def _get_keyring_token_raw() -> str:
+    """Read stored GitHub PAT from keyring safely without raising."""
+    try:
+        import keyring
+
+        token = keyring.get_password("GitHelper", "github_token")
+        return token.strip() if token else ""
+    except Exception:
+        return ""
+
+
+def _inject_keyring_github_auth(env: dict[str, str], use_https_for_ssh: bool = False) -> bool:
+    """Attach stored keyring GitHub PAT via ephemeral GIT_CONFIG_* env vars when present.
+
+    Never writes credentials to disk, .git/config, command-line arguments, or logs.
+    Returns True if a PAT header was injected.
+    """
+    token = _get_keyring_token_raw()
+    if not token:
+        return False
+    try:
+        basic_val = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        env[f"GIT_CONFIG_KEY_{count}"] = "http.https://github.com/.extraheader"
+        env[f"GIT_CONFIG_VALUE_{count}"] = f"AUTHORIZATION: basic {basic_val}"
+        count += 1
+        if use_https_for_ssh:
+            env[f"GIT_CONFIG_KEY_{count}"] = "url.https://github.com/.insteadOf"
+            env[f"GIT_CONFIG_VALUE_{count}"] = "git@github.com:"
+            count += 1
+            env[f"GIT_CONFIG_KEY_{count}"] = "url.https://github.com/.insteadOf"
+            env[f"GIT_CONFIG_VALUE_{count}"] = "ssh://git@github.com/"
+            count += 1
+        env["GIT_CONFIG_COUNT"] = str(count)
+        return True
+    except Exception:
+        return False
+    finally:
+        token = ""
+
+
+def _is_ssh_auth_failure(stderr: str) -> bool:
+    """Return True if git stderr indicates an SSH transport/key failure."""
+    lower = stderr.lower()
+    return any(
+        phrase in lower
+        for phrase in (
+            "permission denied (publickey)",
+            "host key verification failed",
+            "could not read from remote repository",
+            "ssh:",
+            "unable to fork",
+            "connection closed by remote host",
+        )
+    )
+
+
 def _run_git(
     repo_path: Path,
     args: list[str],
     timeout: float = _DEFAULT_TIMEOUT,
-    check_repo: bool = True
+    check_repo: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command in the given repository path."""
-    if check_repo and not is_git_repository(repo_path):
+    if check_repo and args and args[0] not in ("init", "clone") and not is_git_repository(repo_path):
         raise GitRepositoryError(f"Not a git repository: {repo_path}")
 
     git_exe = _get_git_path()
     cmd = [git_exe, *args]
 
-    # Use a custom environment to force English output for predictable parsing,
-    # and to disable interactive credential prompts if possible, though we
-    # rely on the user's credential manager ultimately.
-    env = os.environ.copy()
-    env["LC_ALL"] = "C"
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    is_remote_op = bool(args and args[0] in ("push", "fetch", "pull", "ls-remote", "clone"))
 
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    startupinfo: subprocess.STARTUPINFO | None = None
-    if os.name == "nt":
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 0
+    def _exec_once(use_https_for_ssh: bool) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GCM_INTERACTIVE"] = "never"
 
-    try:
-        result: subprocess.CompletedProcess[str] = subprocess.run(
-            cmd,
-            cwd=str(repo_path),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=creationflags,
-            startupinfo=startupinfo,
-        )
-    except subprocess.TimeoutExpired as e:
-        # Wrap timeout in a standard GitCommandFailedError
-        raise GitCommandFailedError(
-            command=" ".join(cmd),
-            exit_code=-1,
-            stdout=str(e.stdout) if e.stdout else "",
-            stderr=f"Command timed out after {timeout} seconds",
-        ) from e
-    except Exception as e:
-        raise GitCommandFailedError(
-            command=" ".join(cmd),
-            exit_code=-2,
-            stdout="",
-            stderr=str(e),
-        ) from e
+        if is_remote_op:
+            _inject_keyring_github_auth(env, use_https_for_ssh=use_https_for_ssh)
 
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        startupinfo: subprocess.STARTUPINFO | None = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0
+
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(repo_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise GitCommandFailedError(
+                command=redact_secrets(" ".join(cmd)),
+                exit_code=-1,
+                stdout=redact_secrets(str(e.stdout)) if e.stdout else "",
+                stderr=f"Command timed out after {timeout} seconds",
+            ) from e
+        except Exception as e:
+            raise GitCommandFailedError(
+                command=redact_secrets(" ".join(cmd)),
+                exit_code=-2,
+                stdout="",
+                stderr=redact_secrets(str(e)),
+            ) from e
+
+    result = _exec_once(use_https_for_ssh=False)
+    # If an SSH remote failed and a PAT is stored in keyring, seamlessly retry over HTTPS with PAT
+    if result.returncode != 0 and is_remote_op and _get_keyring_token_raw() and _is_ssh_auth_failure(result.stderr):
+        result_https = _exec_once(use_https_for_ssh=True)
+        return result_https
     return result
 
 
 def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) -> None:
-    """Translate non-zero exit codes into specific GitErrors."""
+    """Translate non-zero exit codes into specific GitErrors with redacted user-friendly messages."""
     if result.returncode == 0:
         return
 
-    stderr_lower = result.stderr.lower()
+    stderr = redact_secrets(result.stderr.strip())
+    stdout = redact_secrets(result.stdout.strip())
+    safe_cmd = redact_secrets(cmd_str)
+    stderr_lower = stderr.lower()
 
-    if "conflict" in stderr_lower or "unmerged" in stderr_lower:
-        raise GitConflictError(f"Merge conflict detected: {result.stderr}")
+    if "conflict" in stderr_lower or "unmerged" in stderr_lower or "could not apply" in stderr_lower:
+        raise GitConflictError(f"Merge conflict detected: {stderr}")
 
-    if "authentication failed" in stderr_lower or "could not read username" in stderr_lower or "permission denied" in stderr_lower:
-        raise GitAuthError(f"Git authentication failed: {result.stderr}")
+    if any(
+        phrase in stderr_lower
+        for phrase in [
+            "permission to ",
+            "write access to repository not granted",
+            "requested url returned error: 403",
+            "you are not allowed to push",
+        ]
+    ):
+        raise GitPermissionError(
+            f"You do not have write permission to push to this repository: {stderr}"
+        )
+
+    if any(
+        phrase in stderr_lower
+        for phrase in [
+            "authentication failed",
+            "could not read username",
+            "permission denied",
+            "invalid username or password",
+            "bad credentials",
+            "access denied",
+        ]
+    ):
+        raise GitAuthError(
+            f"Git authentication failed. Please check your GitHub credentials or connection: {stderr}"
+        )
+
+    if any(
+        phrase in stderr_lower
+        for phrase in [
+            "could not resolve host",
+            "unable to access",
+            "timed out",
+            "connection reset",
+            "network is down",
+            "failed to connect",
+            "ssl_error",
+            "fatal: unable to connect",
+        ]
+    ):
+        raise GitNetworkError(
+            f"GitHub could not be reached. Your local work is safe: {stderr}"
+        )
+
+    if any(
+        phrase in stderr_lower
+        for phrase in [
+            "non-fast-forward",
+            "fetch first",
+            "failed to push some refs",
+            "remote contains work that you do not have",
+        ]
+    ):
+        raise GitNonFastForwardError(
+            f"The remote repository has newer commits that you do not have locally. Please update/pull first: {stderr}"
+        )
 
     raise GitCommandFailedError(
-        command=cmd_str,
+        command=safe_cmd,
         exit_code=result.returncode,
-        stdout=result.stdout,
-        stderr=result.stderr,
+        stdout=stdout,
+        stderr=stderr,
     )
 
 
@@ -153,7 +354,7 @@ def is_git_repository(path: Path) -> bool:
         result = _run_git(
             repo_path=path,
             args=["rev-parse", "--show-toplevel"],
-            check_repo=False
+            check_repo=False,
         )
         if result.returncode != 0:
             return False
@@ -174,7 +375,7 @@ def get_status(repo_path: Path) -> ChangeStateSummary:
         return ChangeStateSummary(is_clean=True)
 
     # -z uses NUL characters to separate entries.
-    entries = result.stdout.split('\0')
+    entries = result.stdout.split("\0")
 
     staged = 0
     unstaged = 0
@@ -199,19 +400,18 @@ def get_status(repo_path: Path) -> ChangeStateSummary:
             extensions.add(ext)
 
         # Count categories
-        # status_code[0] is index, status_code[1] is working tree
         x, y = status_code[0], status_code[1]
 
-        if x == '?' and y == '?':
+        if x == "?" and y == "?":
             untracked += 1
         else:
-            if x != ' ':
+            if x != " ":
                 staged += 1
-            if y != ' ':
+            if y != " ":
                 unstaged += 1
 
         # If it's a rename (R or C in index), the next entry is the old path.
-        if x in ('R', 'C'):
+        if x in ("R", "C"):
             i += 1
 
         i += 1
@@ -220,15 +420,14 @@ def get_status(repo_path: Path) -> ChangeStateSummary:
     lines_added = 0
     lines_removed = 0
 
-    # We use numstat for tracked files (staged and unstaged).
     diff_result = _run_git(repo_path, ["diff", "HEAD", "--numstat"])
     if diff_result.returncode == 0 and diff_result.stdout:
-        for line in diff_result.stdout.strip().split('\n'):
-            parts = line.split('\t')
+        for line in diff_result.stdout.strip().split("\n"):
+            parts = line.split("\t")
             if len(parts) >= 2:
                 try:
-                    added = int(parts[0]) if parts[0] != '-' else 0
-                    removed = int(parts[1]) if parts[1] != '-' else 0
+                    added = int(parts[0]) if parts[0] != "-" else 0
+                    removed = int(parts[1]) if parts[1] != "-" else 0
                     lines_added += added
                     lines_removed += removed
                 except ValueError:
@@ -236,9 +435,8 @@ def get_status(repo_path: Path) -> ChangeStateSummary:
 
     files_changed = staged + unstaged + untracked
 
-    # Has source code? (Risk engine logic injected via models, but we check extensions here)
-    # The actual source code logic is in the Risk Engine, but we populate the summary.
     from githelper.domain.risk_engine import SOURCE_CODE_EXTENSIONS
+
     has_source_code = not extensions.isdisjoint(SOURCE_CODE_EXTENSIONS)
 
     return ChangeStateSummary(
@@ -250,17 +448,96 @@ def get_status(repo_path: Path) -> ChangeStateSummary:
         lines_removed=lines_removed,
         file_extensions=frozenset(extensions),
         has_source_code=has_source_code,
-        is_clean=files_changed == 0
+        is_clean=files_changed == 0,
     )
+
+
+def initialize_repository(
+    repo_path: Path,
+    default_branch: str = "main",
+    create_gitignore: bool = True,
+) -> Path | None:
+    """Initialize a local folder as a Git repository with an optional default .gitignore."""
+    if not repo_path.is_dir():
+        raise GitRepositoryError(f"Folder does not exist: {repo_path}")
+
+    gitignore_created: Path | None = None
+    gitignore_path = repo_path / ".gitignore"
+    if create_gitignore and not gitignore_path.exists():
+        gitignore_path.write_text(DEFAULT_GITIGNORE_CONTENT, encoding="utf-8")
+        gitignore_created = gitignore_path
+
+    if not is_git_repository(repo_path):
+        init_res = _run_git(
+            repo_path,
+            ["init", "-b", default_branch],
+            check_repo=False,
+            timeout=10.0,
+        )
+        if init_res.returncode != 0:
+            # Fallback for older Git versions lacking -b
+            fallback_res = _run_git(repo_path, ["init"], check_repo=False, timeout=10.0)
+            _handle_git_error(fallback_res, "git init")
+            _run_git(repo_path, ["checkout", "-B", default_branch], check_repo=False, timeout=5.0)
+
+    return gitignore_created
+
+
+def get_git_user_identity(repo_path: Path) -> tuple[str, str]:
+    """Return configured (user.name, user.email) for the repository or global config."""
+    name_res = _run_git(repo_path, ["config", "user.name"], check_repo=False, timeout=3.0)
+    email_res = _run_git(repo_path, ["config", "user.email"], check_repo=False, timeout=3.0)
+    name = name_res.stdout.strip() if name_res.returncode == 0 else ""
+    email = email_res.stdout.strip() if email_res.returncode == 0 else ""
+    return name, email
+
+
+def resolve_commit_identity_args(
+    repo_path: Path,
+    fallback_name: str = "",
+    fallback_email: str = "",
+) -> list[str]:
+    """Return `-c user.name=...` / `-c user.email=...` args when git author config is unset."""
+    name, email = get_git_user_identity(repo_path)
+    args: list[str] = []
+    chosen_name = fallback_name.strip() or "GitHelper User"
+    if not name:
+        args.extend(["-c", f"user.name={chosen_name}"])
+        name_for_email = fallback_name.strip() or "githelper"
+    else:
+        name_for_email = fallback_name.strip() or name.replace(" ", "").lower() or "githelper"
+
+    if not email:
+        if fallback_email.strip():
+            chosen_email = fallback_email.strip()
+        elif fallback_name.strip():
+            chosen_email = f"{fallback_name.strip()}@users.noreply.github.com"
+        else:
+            chosen_email = f"{name_for_email}@users.noreply.github.com"
+        args.extend(["-c", f"user.email={chosen_email}"])
+    return args
+
+
+def set_local_git_identity(repo_path: Path, name: str, email: str) -> None:
+    """Set repo-local user.name and user.email when global Git config is missing."""
+    if name.strip():
+        res = _run_git(repo_path, ["config", "user.name", name.strip()], check_repo=True, timeout=3.0)
+        _handle_git_error(res, "git config user.name")
+    if email.strip():
+        res = _run_git(repo_path, ["config", "user.email", email.strip()], check_repo=True, timeout=3.0)
+        _handle_git_error(res, "git config user.email")
 
 
 def get_log(repo_path: Path, max_count: int = 50) -> list[CommitRecord]:
     """Retrieve recent commit history."""
-    # Format: %H (hash)|%h (short)|%an (author)|%aI (iso strict)|%s (subject)
+    head_chk = _run_git(repo_path, ["rev-parse", "--verify", "HEAD"], check_repo=True, timeout=3.0)
+    if head_chk.returncode != 0:
+        return []
+
     fmt = "%H|%h|%an|%aI|%s"
     result = _run_git(
         repo_path,
-        ["log", f"-n{max_count}", f"--format={fmt}", "--no-patch"]
+        ["log", f"-n{max_count}", f"--format={fmt}", "--no-patch"],
     )
     _handle_git_error(result, "git log")
 
@@ -268,27 +545,274 @@ def get_log(repo_path: Path, max_count: int = 50) -> list[CommitRecord]:
     if not result.stdout.strip():
         return commits
 
-    for line in result.stdout.strip().split('\n'):
-        parts = line.split('|', 4)
+    for line in result.stdout.strip().split("\n"):
+        parts = line.split("|", 4)
         if len(parts) == 5:
             dt = None
             with contextlib.suppress(ValueError):
                 dt = datetime.fromisoformat(parts[3]).astimezone(UTC)
 
-            commits.append(CommitRecord(
-                hash=parts[0],
-                short_hash=parts[1],
-                author=parts[2],
-                timestamp=dt,
-                message=parts[4].strip()
-            ))
+            commits.append(
+                CommitRecord(
+                    hash=parts[0],
+                    short_hash=parts[1],
+                    author=parts[2],
+                    timestamp=dt,
+                    message=parts[4].strip(),
+                )
+            )
 
     return commits
 
 
+def get_commit_tags(repo_path: Path) -> dict[str, list[str]]:
+    """Map full commit SHA to tag names pointing to that commit."""
+    res = _run_git(repo_path, ["show-ref", "--tags", "-d"], check_repo=True, timeout=5.0)
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+
+    tags_by_sha: dict[str, list[str]] = {}
+    lightweight: dict[str, str] = {}
+    peeled: dict[str, str] = {}
+
+    for line in res.stdout.strip().splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        sha, ref = parts[0].strip(), parts[1].strip()
+        if not ref.startswith("refs/tags/"):
+            continue
+        if ref.endswith("^{}"):
+            tag_name = ref[len("refs/tags/"):-3]
+            peeled[tag_name] = sha
+        else:
+            tag_name = ref[len("refs/tags/"):]
+            lightweight[tag_name] = sha
+
+    for tag_name, sha in lightweight.items():
+        target_sha = peeled.get(tag_name, sha)
+        tags_by_sha.setdefault(target_sha, []).append(tag_name)
+
+    return tags_by_sha
+
+
+def get_unpushed_commit_hashes(repo_path: Path) -> set[str]:
+    """Return full SHAs of local commits not yet pushed to upstream/origin."""
+    if not is_git_repository(repo_path):
+        return set()
+
+    head_chk = _run_git(repo_path, ["rev-parse", "--verify", "HEAD"], check_repo=False, timeout=3.0)
+    if head_chk.returncode != 0:
+        return set()
+
+    res = _run_git(repo_path, ["rev-list", "@{u}..HEAD"], check_repo=False, timeout=5.0)
+    if res.returncode == 0:
+        return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+    branch = get_current_branch(repo_path)
+    chk = _run_git(repo_path, ["rev-parse", "--verify", f"origin/{branch}"], check_repo=False, timeout=3.0)
+    if chk.returncode == 0:
+        res2 = _run_git(repo_path, ["rev-list", f"origin/{branch}..HEAD"], check_repo=False, timeout=5.0)
+        if res2.returncode == 0:
+            return {line.strip() for line in res2.stdout.splitlines() if line.strip()}
+
+    if has_remote(repo_path, "origin"):
+        res_head = _run_git(repo_path, ["rev-list", "HEAD"], check_repo=False, timeout=5.0)
+        if res_head.returncode == 0:
+            return {line.strip() for line in res_head.stdout.splitlines() if line.strip()}
+
+    return set()
+
+
+def get_commit_history(repo_path: Path, max_count: int = 50) -> list[CommitRecord]:
+    """Retrieve commit history enriched with pushed/local status and Git tags."""
+    raw_commits = get_log(repo_path, max_count=max_count)
+    if not raw_commits:
+        return []
+
+    unpushed = get_unpushed_commit_hashes(repo_path)
+    tags_map = get_commit_tags(repo_path)
+
+    return [
+        CommitRecord(
+            hash=c.hash,
+            short_hash=c.short_hash,
+            message=c.message,
+            author=c.author,
+            timestamp=c.timestamp,
+            is_stable=c.is_stable,
+            is_pushed=c.hash not in unpushed,
+            tags=tuple(sorted(tags_map.get(c.hash, []))),
+        )
+        for c in raw_commits
+    ]
+
+
+def get_commit_changes(repo_path: Path, commit_hash: str) -> list[FileDiffEntry]:
+    """Return file-level changes introduced by a specific commit."""
+    try:
+        safe_commit = validate_git_commit_ish(commit_hash, "commit_hash")
+    except ValueError as e:
+        raise GitError(str(e)) from e
+
+    ns_res = _run_git(
+        repo_path,
+        ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", safe_commit, "--"],
+        check_repo=True,
+        timeout=8.0,
+    )
+    _handle_git_error(ns_res, "git diff-tree --name-status")
+
+    status_map: dict[str, str] = {}
+    for line in ns_res.stdout.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            status_map[parts[-1]] = parts[0][0]
+
+    num_res = _run_git(
+        repo_path,
+        ["diff-tree", "--no-commit-id", "--numstat", "-r", "--root", safe_commit, "--"],
+        check_repo=True,
+        timeout=8.0,
+    )
+    _handle_git_error(num_res, "git diff-tree --numstat")
+
+    entries: list[FileDiffEntry] = []
+    for line in num_res.stdout.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            try:
+                added = int(parts[0]) if parts[0] != "-" else 0
+                removed = int(parts[1]) if parts[1] != "-" else 0
+            except ValueError:
+                added, removed = 0, 0
+
+            filepath = parts[2]
+            s_char = status_map.get(filepath, "M")
+            ctype = FileChangeType.MODIFIED
+            if s_char == "A":
+                ctype = FileChangeType.ADDED
+            elif s_char == "D":
+                ctype = FileChangeType.DELETED
+            elif s_char == "R":
+                ctype = FileChangeType.RENAMED
+            elif s_char == "C":
+                ctype = FileChangeType.COPIED
+
+            entries.append(
+                FileDiffEntry(
+                    relative_path=filepath,
+                    change_type=ctype,
+                    lines_added=added,
+                    lines_removed=removed,
+                )
+            )
+    return entries
+
+
+def create_tag(
+    repo_path: Path,
+    tag_name: str,
+    commit_hash: str = "HEAD",
+    push_tag: bool = False,
+    remote: str = "origin",
+) -> None:
+    """Create a Git tag on a commit and optionally push that tag to remote."""
+    try:
+        clean_tag = validate_git_ref_name(tag_name, "tag")
+        safe_commit = validate_git_commit_ish(commit_hash, "commit_hash")
+        safe_remote = validate_remote_name(remote)
+    except ValueError as e:
+        raise GitError(str(e)) from e
+
+    chk = _run_git(
+        repo_path,
+        ["check-ref-format", f"refs/tags/{clean_tag}"],
+        check_repo=True,
+        timeout=3.0,
+    )
+    if chk.returncode != 0:
+        raise GitError(f"Invalid Git tag name: '{clean_tag}'")
+
+    tag_res = _run_git(repo_path, ["tag", "--", clean_tag, safe_commit], check_repo=True, timeout=5.0)
+    _handle_git_error(tag_res, f"git tag {clean_tag}")
+
+    if push_tag and has_remote(repo_path, safe_remote):
+        push_res = _run_git(
+            repo_path,
+            ["push", safe_remote, "--", f"refs/tags/{clean_tag}"],
+            check_repo=True,
+            timeout=_PUSH_TIMEOUT,
+        )
+        _handle_git_error(push_res, f"git push {safe_remote} {clean_tag}")
+
+
+def export_commit_to_folder(repo_path: Path, commit_hash: str, dest_dir: Path) -> Path:
+    """Safely export a non-destructive copy of a commit snapshot into dest_dir.
+
+    Never modifies the active working tree and never executes reset --hard.
+    """
+    if not is_git_repository(repo_path):
+        raise GitRepositoryError(f"Not a git repository: {repo_path}")
+
+    try:
+        safe_commit = validate_git_commit_ish(commit_hash, "commit_hash")
+    except ValueError as e:
+        raise GitError(str(e)) from e
+
+    short_res = _run_git(repo_path, ["rev-parse", "--short", safe_commit, "--"], check_repo=True, timeout=5.0)
+    _handle_git_error(short_res, "git rev-parse --short")
+    short_sha = validate_git_commit_ish(short_res.stdout.strip() or safe_commit[:7], "short_sha")
+
+    folder_name = f"{repo_path.name}-{short_sha}"
+    export_root = resolve_safe_subpath(dest_dir, folder_name)
+    export_root.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp_zip:
+        tmp_zip_path = Path(tmp_zip.name)
+
+    try:
+        arch_res = _run_git(
+            repo_path,
+            ["archive", "--format=zip", f"--output={tmp_zip_path}", safe_commit],
+            check_repo=True,
+            timeout=30.0,
+        )
+        _handle_git_error(arch_res, "git archive")
+
+        safe_extract_zip(tmp_zip_path, export_root)
+    finally:
+        with contextlib.suppress(Exception):
+            if tmp_zip_path.exists():
+                tmp_zip_path.unlink()
+
+    return export_root
+
+
+def _parse_porcelain_path(raw: str) -> tuple[str, str]:
+    """Parse a porcelain v1 path fragment into `(new_path, old_path_if_renamed)`."""
+    text = raw.rstrip("\r\n")
+    if " -> " in text:
+        old_p, new_p = text.split(" -> ", 1)
+        old_clean = old_p.strip()
+        new_clean = new_p.strip()
+        if old_clean.startswith('"') and old_clean.endswith('"') and len(old_clean) >= 2:
+            old_clean = old_clean[1:-1]
+        if new_clean.startswith('"') and new_clean.endswith('"') and len(new_clean) >= 2:
+            new_clean = new_clean[1:-1]
+        return new_clean, old_clean
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        text = text[1:-1]
+    return text, ""
+
+
 def get_changed_files(repo_path: Path) -> list[tuple[str, str]]:
     """Return list of (status_code, relative_path) for all modified/untracked files."""
-    result = _run_git(repo_path, ["status", "--porcelain"], check_repo=True)
+    result = _run_git(
+        repo_path,
+        ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+        check_repo=True,
+    )
     if result.returncode != 0:
         return []
 
@@ -297,9 +821,108 @@ def get_changed_files(repo_path: Path) -> list[tuple[str, str]]:
         if len(line) < 4:
             continue
         status = line[:2].strip()
-        filepath = line[3:].strip().strip('"')
+        filepath, _old_path = _parse_porcelain_path(line[3:])
         changes.append((status, filepath))
     return changes
+
+
+def selective_stage_and_commit(
+    repo_path: Path,
+    message: str,
+    selected_files: list[str] | tuple[str, ...],
+    author_name: str = "",
+    author_email: str = "",
+) -> str:
+    """Stage ONLY the user-selected files and create a single commit.
+
+    1. Validates commit message is not empty.
+    2. Rechecks repository state to ensure selected files haven't changed.
+    3. Resets index so only chosen files will be staged.
+    4. Stages explicitly the selected files (including deletions, spaces, renames).
+    5. Ensures author identity via `-c user.name=... -c user.email=...` fallback if unset.
+    6. Creates exactly one commit and returns new commit SHA.
+    """
+    clean_msg = message.strip()
+    if not clean_msg:
+        raise GitError("Commit message cannot be empty.")
+
+    if not selected_files:
+        raise GitError("No files selected for commit.")
+
+    # Recheck repository state immediately before staging (capturing rename sources if staged)
+    status_res = _run_git(
+        repo_path,
+        ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+        check_repo=True,
+    )
+    current_filepaths: set[str] = set()
+    rename_sources: dict[str, str] = {}
+    for line in status_res.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        new_p, old_p = _parse_porcelain_path(line[3:])
+        current_filepaths.add(new_p)
+        if old_p:
+            rename_sources[new_p] = old_p
+
+    for sf in selected_files:
+        try:
+            resolve_safe_subpath(repo_path, sf)
+        except ValueError as e:
+            raise GitError(str(e)) from e
+        if sf not in current_filepaths:
+            raise GitWorkingTreeChangedError(
+                f"Repository changed since you selected the files. '{sf}' is no longer modified."
+            )
+
+    # Unstage any previously staged files so index contains strictly selected files
+    head_chk = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=False, timeout=3.0)
+    if head_chk.returncode == 0:
+        _run_git(repo_path, ["reset", "HEAD", "--"], check_repo=False, timeout=5.0)
+    else:
+        _run_git(
+            repo_path,
+            ["rm", "--cached", "-r", "--ignore-unmatch", "."],
+            check_repo=False,
+            timeout=5.0,
+        )
+
+    # Build path list preserving rename source deletions when needed
+    paths_to_stage: list[str] = []
+    seen_paths: set[str] = set()
+    for sf in selected_files:
+        if sf not in seen_paths:
+            paths_to_stage.append(sf)
+            seen_paths.add(sf)
+        old_src = rename_sources.get(sf)
+        if old_src and old_src not in seen_paths:
+            paths_to_stage.append(old_src)
+            seen_paths.add(old_src)
+
+    # Stage ONLY the selected files (git add -- handles deletions, spaces, untracked, modified)
+    add_result = _run_git(repo_path, ["add", "--", *paths_to_stage], check_repo=True, timeout=15.0)
+    _handle_git_error(add_result, "git add")
+
+    identity_args = resolve_commit_identity_args(
+        repo_path,
+        fallback_name=author_name,
+        fallback_email=author_email,
+    )
+
+    # Create exactly ONE commit
+    commit_result = _run_git(
+        repo_path,
+        [*identity_args, "commit", "-m", clean_msg],
+        check_repo=True,
+        timeout=15.0,
+    )
+    _handle_git_error(commit_result, "git commit")
+
+    # Get new commit SHA
+    hash_result = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=True, timeout=5.0)
+    _handle_git_error(hash_result, "git rev-parse HEAD")
+
+    return hash_result.stdout.strip()
 
 
 def commit(
@@ -307,35 +930,49 @@ def commit(
     message: str,
     files: list[str] | tuple[str, ...] | None = None,
     push_after: bool = False,
+    author_name: str = "",
+    author_email: str = "",
 ) -> str:
     """Commit specified files or all current changes (tracked and untracked).
 
     Args:
         repo_path: Path to the repository.
         message: Commit message.
-        files: Optional list of relative file paths to stage. If None or empty, stages all (-A).
+        files: Optional list of relative file paths to stage. If None, stages all (-A).
         push_after: Whether to push to remote after committing.
+        author_name: Fallback Git author name if git config user.name is unset.
+        author_email: Fallback Git author email if git config user.email is unset.
 
     Returns the new commit hash.
     """
-    # 1. Stage files (specific files or all changes)
+    clean_msg = message.strip()
+    if not clean_msg:
+        raise GitError("Commit message cannot be empty.")
+
     if files:
-        add_result = _run_git(repo_path, ["add", "--", *files])
+        new_hash = selective_stage_and_commit(
+            repo_path,
+            clean_msg,
+            files,
+            author_name=author_name,
+            author_email=author_email,
+        )
     else:
         add_result = _run_git(repo_path, ["add", "-A"])
-    _handle_git_error(add_result, "git add")
+        _handle_git_error(add_result, "git add")
 
-    # 2. Commit
-    commit_result = _run_git(repo_path, ["commit", "-m", message])
-    _handle_git_error(commit_result, "git commit")
+        identity_args = resolve_commit_identity_args(
+            repo_path,
+            fallback_name=author_name,
+            fallback_email=author_email,
+        )
+        commit_result = _run_git(repo_path, [*identity_args, "commit", "-m", clean_msg])
+        _handle_git_error(commit_result, "git commit")
 
-    # 3. Get the new hash
-    hash_result = _run_git(repo_path, ["rev-parse", "HEAD"])
-    _handle_git_error(hash_result, "git rev-parse")
+        hash_result = _run_git(repo_path, ["rev-parse", "HEAD"])
+        _handle_git_error(hash_result, "git rev-parse")
+        new_hash = hash_result.stdout.strip()
 
-    new_hash = hash_result.stdout.strip()
-
-    # 4. Push if requested
     if push_after:
         push(repo_path)
 
@@ -343,33 +980,203 @@ def commit(
 
 
 def push(repo_path: Path, remote: str = "origin", branch: str | None = None) -> None:
-    """Push the current branch or specified commits to the remote."""
-    args = ["push", remote]
-    if branch:
-        args.append(branch)
+    """Push the current branch or specified commits to the remote without force."""
+    if not is_git_repository(repo_path):
+        raise GitRepositoryError(f"Not a git repository: {repo_path}")
+
+    try:
+        safe_remote = validate_remote_name(remote)
+        current_branch = validate_git_ref_name(branch or get_current_branch(repo_path), "branch")
+    except ValueError as e:
+        raise GitError(str(e)) from e
+
+    # Check if upstream tracking branch is configured
+    upstream_chk = _run_git(
+        repo_path,
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        check_repo=False,
+        timeout=3.0,
+    )
+    has_upstream = upstream_chk.returncode == 0 and bool(upstream_chk.stdout.strip())
+
+    if has_upstream and not branch:
+        args = ["push", safe_remote]
+    else:
+        args = ["push", "-u", safe_remote, "--", current_branch]
+
     result = _run_git(repo_path, args, check_repo=True, timeout=_PUSH_TIMEOUT)
+    if result.returncode != 0 and args == ["push", safe_remote]:
+        stderr_lower = result.stderr.lower()
+        if "no upstream branch" in stderr_lower or "does not match" in stderr_lower:
+            result = _run_git(
+                repo_path,
+                ["push", "-u", safe_remote, "--", current_branch],
+                check_repo=True,
+                timeout=_PUSH_TIMEOUT,
+            )
     _handle_git_error(result, "git push")
+
+
+def fetch(repo_path: Path, remote: str = "origin") -> None:
+    """Fetch remote refs safely with keyring PAT authentication if connected."""
+    if not is_git_repository(repo_path):
+        raise GitRepositoryError(f"Not a git repository: {repo_path}")
+    try:
+        safe_remote = validate_remote_name(remote)
+    except ValueError as e:
+        raise GitError(str(e)) from e
+    if not has_remote(repo_path, safe_remote):
+        raise GitError(f"Remote '{safe_remote}' is not configured.")
+    result = _run_git(repo_path, ["fetch", safe_remote], check_repo=True, timeout=_PUSH_TIMEOUT)
+    _handle_git_error(result, f"git fetch {safe_remote}")
+
+
+def get_behind_count(repo_path: Path, remote: str = "origin") -> int:
+    """Return number of remote commits not yet present locally (0 if unknown or up to date)."""
+    if not is_git_repository(repo_path):
+        return 0
+    upstream_res = _run_git(
+        repo_path,
+        ["rev-list", "HEAD..@{u}", "--count"],
+        check_repo=False,
+        timeout=5.0,
+    )
+    if upstream_res.returncode == 0:
+        try:
+            return int(upstream_res.stdout.strip())
+        except (ValueError, TypeError):
+            return 0
+    branch = get_current_branch(repo_path)
+    chk = _run_git(
+        repo_path,
+        ["rev-parse", "--verify", f"{remote}/{branch}"],
+        check_repo=False,
+        timeout=3.0,
+    )
+    if chk.returncode == 0:
+        res = _run_git(
+            repo_path,
+            ["rev-list", f"HEAD..{remote}/{branch}", "--count"],
+            check_repo=False,
+            timeout=5.0,
+        )
+        if res.returncode == 0:
+            try:
+                return int(res.stdout.strip())
+            except (ValueError, TypeError):
+                return 0
+    return 0
+
+
+def get_conflicting_files(repo_path: Path) -> list[str]:
+    """Return relative paths of currently conflicted / unmerged files."""
+    diff_res = _run_git(
+        repo_path,
+        ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"],
+        check_repo=False,
+        timeout=5.0,
+    )
+    files: list[str] = [line.strip() for line in diff_res.stdout.splitlines() if line.strip()]
+    if files:
+        return files
+
+    st_res = _run_git(
+        repo_path,
+        ["-c", "core.quotePath=false", "status", "--porcelain=v1"],
+        check_repo=False,
+        timeout=5.0,
+    )
+    for line in st_res.stdout.splitlines():
+        if len(line) >= 4:
+            xy = line[:2]
+            if "U" in xy or xy in ("DD", "AA"):
+                fp, _ = _parse_porcelain_path(line[3:])
+                if fp not in files:
+                    files.append(fp)
+    return files
+
+
+def pull_update(
+    repo_path: Path,
+    remote: str = "origin",
+    branch: str | None = None,
+) -> tuple[bool, str]:
+    """Fetch remote and safely pull with `--rebase --autostash` (never `--force`).
+
+    If a merge/rebase conflict occurs, aborts rebase cleanly and raises GitConflictError
+    listing the exact conflicting file paths.
+    """
+    if not is_git_repository(repo_path):
+        raise GitRepositoryError(f"Not a git repository: {repo_path}")
+
+    in_op, op_name = check_in_progress_operations(repo_path)
+    if in_op:
+        raise GitError(f"Cannot pull update while '{op_name}' is already in progress.")
+
+    cur_branch = branch or get_current_branch(repo_path)
+    if cur_branch == "HEAD":
+        raise GitError("Cannot pull while in detached HEAD state. Switch to a branch first.")
+
+    fetch(repo_path, remote=remote)
+
+    # Check if remote branch exists yet; an empty remote repo has no branches to pull
+    has_remote_branch = (
+        _run_git(
+            repo_path,
+            ["rev-parse", "--verify", f"refs/remotes/{remote}/{cur_branch}"],
+            check_repo=False,
+            timeout=3.0,
+        ).returncode
+        == 0
+    )
+    if not has_remote_branch:
+        return True, f"Remote '{remote}' has no '{cur_branch}' branch yet — ready to push."
+
+    before_sha = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=False, timeout=3.0).stdout.strip()
+    pull_res = _run_git(
+        repo_path,
+        ["pull", "--rebase", "--autostash", remote, cur_branch],
+        check_repo=True,
+        timeout=_PUSH_TIMEOUT,
+    )
+    if pull_res.returncode != 0:
+        combined = f"{pull_res.stdout}\n{pull_res.stderr}".lower()
+        in_rebase, _ = check_in_progress_operations(repo_path)
+        conflicting = get_conflicting_files(repo_path)
+        if in_rebase or conflicting or "conflict" in combined or "could not apply" in combined:
+            if in_rebase:
+                _run_git(repo_path, ["rebase", "--abort"], check_repo=False, timeout=10.0)
+            file_list = ", ".join(conflicting) if conflicting else "one or more modified files"
+            raise GitConflictError(
+                f"Update aborted safely to protect your changes due to conflicts in: {file_list}"
+            )
+        _handle_git_error(pull_res, f"git pull --rebase --autostash {remote} {cur_branch}")
+
+    after_sha = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=False, timeout=3.0).stdout.strip()
+    if before_sha == after_sha:
+        return True, "Already up to date with remote."
+    return True, f"Updated '{cur_branch}' from '{remote}' cleanly."
+
+
+def verify_push(repo_path: Path) -> bool:
+    """Verify that push succeeded and no unpushed commits remain."""
+    return get_unpushed_count(repo_path) == 0
 
 
 def diff_stat(repo_path: Path, from_commit: str) -> CompareResult:
     """Generate a file-level difference summary between current state and a commit."""
-    # We use --name-status to get the change type, and --numstat to get lines.
-    # It's easier to run them separately and combine.
-
-    # Get status mapping (M, A, D, etc.)
     status_result = _run_git(repo_path, ["diff", "--name-status", from_commit])
     _handle_git_error(status_result, "git diff --name-status")
 
     status_map = {}
-    for line in status_result.stdout.strip().split('\n'):
+    for line in status_result.stdout.strip().split("\n"):
         if not line:
             continue
-        parts = line.split('\t')
+        parts = line.split("\t")
         if len(parts) >= 2:
-            change_char = parts[0][0] # Could be 'M', 'A', 'D', 'R100', etc.
+            change_char = parts[0][0]
             status_map[parts[-1]] = change_char
 
-    # Get line counts
     numstat_result = _run_git(repo_path, ["diff", "--numstat", from_commit])
     _handle_git_error(numstat_result, "git diff --numstat")
 
@@ -377,22 +1184,21 @@ def diff_stat(repo_path: Path, from_commit: str) -> CompareResult:
     total_added = 0
     total_removed = 0
 
-    for line in numstat_result.stdout.strip().split('\n'):
+    for line in numstat_result.stdout.strip().split("\n"):
         if not line:
             continue
-        parts = line.split('\t')
+        parts = line.split("\t")
         if len(parts) >= 3:
             try:
-                added = int(parts[0]) if parts[0] != '-' else 0
-                removed = int(parts[1]) if parts[1] != '-' else 0
+                added = int(parts[0]) if parts[0] != "-" else 0
+                removed = int(parts[1]) if parts[1] != "-" else 0
             except ValueError:
                 added = 0
                 removed = 0
 
             filepath = parts[2]
-            status_char = status_map.get(filepath, 'M')
+            status_char = status_map.get(filepath, "M")
 
-            # Map git status char to our enum
             ctype = FileChangeType.MODIFIED
             if status_char == "A":
                 ctype = FileChangeType.ADDED
@@ -403,12 +1209,14 @@ def diff_stat(repo_path: Path, from_commit: str) -> CompareResult:
             elif status_char == "C":
                 ctype = FileChangeType.COPIED
 
-            entries.append(FileDiffEntry(
-                relative_path=filepath,
-                change_type=ctype,
-                lines_added=added,
-                lines_removed=removed
-            ))
+            entries.append(
+                FileDiffEntry(
+                    relative_path=filepath,
+                    change_type=ctype,
+                    lines_added=added,
+                    lines_removed=removed,
+                )
+            )
 
             total_added += added
             total_removed += removed
@@ -417,27 +1225,66 @@ def diff_stat(repo_path: Path, from_commit: str) -> CompareResult:
         baseline_commit=from_commit,
         total_files_changed=len(entries),
         total_lines_changed=total_added + total_removed,
-        files=tuple(entries)
+        files=tuple(entries),
     )
 
 
 def get_unpushed_count(repo_path: Path) -> int:
-    """Get the count of local commits ahead of upstream branch.
+    """Get count of local commits ahead of remote.
 
-    Returns 0 if up to date or if no upstream tracking branch is configured.
+    Checks:
+    1. Upstream tracking branch (@{u}..HEAD)
+    2. If no tracking branch, checks remote 'origin/<current_branch>..HEAD'
+    3. If remote branch does not exist yet, counts all commits on current branch.
+    4. Returns 0 if up to date or empty repo.
     """
+    if not is_git_repository(repo_path):
+        return 0
+
+    # 1. Try standard upstream tracking
     result = _run_git(
         repo_path,
         ["rev-list", "@{u}..HEAD", "--count"],
-        check_repo=True,
+        check_repo=False,
         timeout=5.0,
     )
-    if result.returncode != 0:
-        return 0
-    try:
-        return int(result.stdout.strip())
-    except (ValueError, TypeError):
-        return 0
+    if result.returncode == 0:
+        try:
+            return int(result.stdout.strip())
+        except (ValueError, TypeError):
+            return 0
+
+    # 2. Check if origin/<branch> exists locally
+    branch = get_current_branch(repo_path)
+    chk = _run_git(
+        repo_path,
+        ["rev-parse", "--verify", f"origin/{branch}"],
+        check_repo=False,
+        timeout=3.0,
+    )
+    if chk.returncode == 0:
+        res = _run_git(
+            repo_path,
+            ["rev-list", f"origin/{branch}..HEAD", "--count"],
+            check_repo=False,
+            timeout=5.0,
+        )
+        if res.returncode == 0:
+            try:
+                return int(res.stdout.strip())
+            except (ValueError, TypeError):
+                return 0
+
+    # 3. Check if origin exists at all
+    if has_remote(repo_path, "origin"):
+        res_head = _run_git(repo_path, ["rev-list", "HEAD", "--count"], check_repo=False, timeout=5.0)
+        if res_head.returncode == 0:
+            try:
+                return int(res_head.stdout.strip())
+            except (ValueError, TypeError):
+                return 0
+
+    return 0
 
 
 def get_current_branch(repo_path: Path) -> str:
@@ -451,6 +1298,15 @@ def get_current_branch(repo_path: Path) -> str:
     if result.returncode == 0 and result.stdout.strip():
         return result.stdout.strip()
     return "main"
+
+
+def has_remote(repo_path: Path, remote_name: str = "origin") -> bool:
+    """Check if repository has a named remote configured."""
+    result = _run_git(repo_path, ["remote"], check_repo=False, timeout=3.0)
+    if result.returncode != 0:
+        return False
+    remotes = [r.strip() for r in result.stdout.splitlines() if r.strip()]
+    return remote_name in remotes
 
 
 def get_remote_url(repo_path: Path, remote: str = "origin") -> str:
@@ -476,7 +1332,6 @@ def get_remote_info(repo_path: Path, remote: str = "origin") -> RemoteInfo:
     owner = ""
     repository = ""
 
-    # Match HTTPS: https://github.com/owner/repo.git or SSH: git@github.com:owner/repo.git
     match = re.search(r"github\.com[:/]([^/]+)/([^/\.]+)", url, re.IGNORECASE)
     if match:
         owner = match.group(1)
@@ -497,14 +1352,111 @@ def get_remote_info(repo_path: Path, remote: str = "origin") -> RemoteInfo:
     )
 
 
-def check_in_progress_operations(repo_path: Path) -> tuple[bool, str]:
-    """Check if repository is currently in a merge, rebase, or cherry-pick state.
+def normalize_github_url(url: str) -> tuple[bool, str, str, str]:
+    """Normalize and validate a GitHub repository URL.
 
-    Returns (is_in_progress, operation_name).
+    Accepts HTTPS: https://github.com/owner/repo(.git)
+    Accepts SSH: git@github.com:owner/repo(.git)
+
+    Returns (is_valid, normalized_url, owner, repo_name).
     """
+    raw = url.strip()
+    if not raw:
+        return False, "", "", ""
+
+    https_match = re.match(
+        r"^https?://github\.com/([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+?)(?:\.git)?/?$",
+        raw,
+        re.IGNORECASE,
+    )
+    if https_match:
+        owner, repo_name = https_match.group(1), https_match.group(2)
+        norm_url = f"https://github.com/{owner}/{repo_name}.git"
+        return True, norm_url, owner, repo_name
+
+    ssh_match = re.match(
+        r"^git@github\.com:([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+?)(?:\.git)?/?$",
+        raw,
+        re.IGNORECASE,
+    )
+    if ssh_match:
+        owner, repo_name = ssh_match.group(1), ssh_match.group(2)
+        norm_url = f"git@github.com:{owner}/{repo_name}.git"
+        return True, norm_url, owner, repo_name
+
+    return False, "", "", ""
+
+
+def rename_remote(repo_path: Path, old_name: str, new_name: str) -> None:
+    """Rename an existing git remote safely."""
+    try:
+        old_safe = validate_remote_name(old_name)
+        new_safe = validate_remote_name(new_name)
+    except ValueError as e:
+        raise GitError(str(e)) from e
+    res = _run_git(repo_path, ["remote", "rename", old_safe, new_safe], check_repo=True, timeout=5.0)
+    _handle_git_error(res, f"git remote rename {old_safe} {new_safe}")
+
+
+def convert_ssh_to_https_url(url: str) -> str:
+    """Convert a GitHub SSH URL (git@github.com:o/r.git) to HTTPS URL if applicable."""
+    ok, _norm, owner, repo = normalize_github_url(url)
+    if ok and owner and repo:
+        return f"https://github.com/{owner}/{repo}.git"
+    return url
+
+
+def sync_upstream_branch_locally(
+    repo_path: Path,
+    branch: str | None = None,
+) -> tuple[bool, str]:
+    """Fetch `upstream` remote and rebase current branch onto `upstream/<branch>` safely."""
+    if not has_remote(repo_path, "upstream"):
+        raise GitError("No local 'upstream' remote is configured for this repository.")
+    return pull_update(repo_path, remote="upstream", branch=branch)
+
+
+def set_or_add_remote(
+    repo_path: Path,
+    url: str,
+    remote_name: str = "origin",
+    allow_overwrite: bool = False,
+) -> None:
+    """Safely configure remote URL without silently overwriting."""
+    existing_url = get_remote_url(repo_path, remote_name)
+    if not existing_url:
+        res = _run_git(repo_path, ["remote", "add", remote_name, url], check_repo=True)
+        _handle_git_error(res, f"git remote add {remote_name}")
+    elif existing_url != url:
+        if not allow_overwrite:
+            raise GitError(
+                f"Remote '{remote_name}' already exists with URL '{existing_url}'. Explicit confirmation is required to replace it."
+            )
+        res = _run_git(repo_path, ["remote", "set-url", remote_name, url], check_repo=True)
+        _handle_git_error(res, f"git remote set-url {remote_name}")
+
+
+def test_remote_connectivity(
+    repo_path: Path,
+    remote_name: str = "origin",
+    timeout: float = 6.0,
+) -> tuple[bool, str]:
+    """Perform non-destructive ls-remote check against remote."""
+    res = _run_git(
+        repo_path,
+        ["ls-remote", "--heads", remote_name],
+        check_repo=True,
+        timeout=timeout,
+    )
+    if res.returncode == 0:
+        return True, ""
+    return False, res.stderr.strip() or "Could not reach remote repository."
+
+
+def check_in_progress_operations(repo_path: Path) -> tuple[bool, str]:
+    """Check if repository is currently in a merge, rebase, or cherry-pick state."""
     git_dir = repo_path / ".git"
     if not git_dir.exists() and (repo_path / ".git").is_file():
-        # Handle git worktree or submodule
         try:
             with open(repo_path / ".git", encoding="utf-8") as f:
                 line = f.read().strip()
@@ -528,26 +1480,28 @@ def check_in_progress_operations(repo_path: Path) -> tuple[bool, str]:
 def scan_sensitive_and_large_files(
     repo_path: Path,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Scan uncommitted files for sensitive credentials or unusually large files.
-
-    Returns (sensitive_warnings, large_file_warnings).
-    """
+    """Scan uncommitted files for sensitive credentials or unusually large files."""
     sensitive_warnings: list[str] = []
     large_file_warnings: list[str] = []
 
-    # Sensitive patterns
     sensitive_patterns = [
         re.compile(r"^\.env(\..+)?$", re.IGNORECASE),
         re.compile(r"^.*id_rsa(\.pub)?$", re.IGNORECASE),
         re.compile(r"^.*id_ed25519(\.pub)?$", re.IGNORECASE),
+        re.compile(r"^.*id_ecdsa(\.pub)?$", re.IGNORECASE),
+        re.compile(r"^.*id_dsa(\.pub)?$", re.IGNORECASE),
         re.compile(r"^.*\.pem$", re.IGNORECASE),
         re.compile(r"^.*\.key$", re.IGNORECASE),
+        re.compile(r"^.*\.pfx$", re.IGNORECASE),
+        re.compile(r"^.*\.p12$", re.IGNORECASE),
+        re.compile(r"^\.npmrc$", re.IGNORECASE),
+        re.compile(r"^\.pypirc$", re.IGNORECASE),
         re.compile(r"^.*credentials.*\.json$", re.IGNORECASE),
         re.compile(r"^.*service_account.*\.json$", re.IGNORECASE),
-        re.compile(r"^.*secret.*\.json$", re.IGNORECASE),
+        re.compile(r"^.*secret.*\.(json|txt|yml|yaml|env)$", re.IGNORECASE),
+        re.compile(r"^.*token.*\.(json|txt|yml|yaml|env)$", re.IGNORECASE),
     ]
 
-    # Get untracked and modified files
     result = _run_git(repo_path, ["status", "--porcelain"], check_repo=True)
     if result.returncode != 0:
         return (), ()
@@ -556,20 +1510,20 @@ def scan_sensitive_and_large_files(
         if len(line) < 4:
             continue
         filepath_str = line[3:].strip().strip('"')
+        if " -> " in filepath_str:
+            filepath_str = filepath_str.split(" -> ")[-1].strip().strip('"')
         file_path = repo_path / filepath_str
         filename = file_path.name
 
-        # Check sensitive patterns
         for pat in sensitive_patterns:
             if pat.match(filename) or pat.match(filepath_str):
                 sensitive_warnings.append(filepath_str)
                 break
 
-        # Check large files (> 10 MB)
         if file_path.exists() and not file_path.is_dir():
             try:
                 size_mb = file_path.stat().st_size / (1024 * 1024)
-                if size_mb > 10.0:
+                if size_mb > 50.0:
                     large_file_warnings.append(f"{filepath_str} ({size_mb:.1f} MB)")
             except Exception:
                 pass
@@ -579,6 +1533,14 @@ def scan_sensitive_and_large_files(
 
 def perform_preflight(repo_path: Path) -> PreflightCheckResult:
     """Execute complete safety preflight before allowing commit & push."""
+    git_ok, git_msg = is_git_installed()
+    if not git_ok:
+        return PreflightCheckResult(
+            is_valid_repo=False,
+            is_ready=False,
+            blocker_reason=f"{git_msg} Download Git from https://git-scm.com/download/win",
+        )
+
     if not is_git_repository(repo_path):
         return PreflightCheckResult(
             is_valid_repo=False,
@@ -588,6 +1550,17 @@ def perform_preflight(repo_path: Path) -> PreflightCheckResult:
 
     branch = get_current_branch(repo_path)
     remote_info = get_remote_info(repo_path)
+
+    # Detached HEAD check
+    if branch == "HEAD":
+        return PreflightCheckResult(
+            is_valid_repo=True,
+            branch="HEAD (detached)",
+            remote_url=remote_info.url,
+            remote_owner_repo=remote_info.display_name,
+            is_ready=False,
+            blocker_reason="Repository is in detached HEAD state. Switch to a named branch before committing.",
+        )
 
     # In-progress operations check
     in_op, op_name = check_in_progress_operations(repo_path)
@@ -634,7 +1607,6 @@ def perform_preflight(repo_path: Path) -> PreflightCheckResult:
             blocker_reason="Repository has merge conflicts. Please resolve conflicts before committing.",
         )
 
-    # Sensitive and large files check
     sens_warn, large_warn = scan_sensitive_and_large_files(repo_path)
     unpushed = get_unpushed_count(repo_path)
 
@@ -657,5 +1629,3 @@ def perform_preflight(repo_path: Path) -> PreflightCheckResult:
         is_ready=True,
         blocker_reason="",
     )
-
-

@@ -4,14 +4,8 @@ Pure decision logic: given elapsed time since last commit and last reminder,
 determines whether now is an appropriate moment to interrupt the user.
 
 Zero dependencies on Git, OS, UI, or Qt. Wall-clock time is injected as a
-parameter â€” never read internally â€” so this module is fully testable without
+parameter — never read internally — so this module is fully testable without
 mocking time.
-
-Implements:
-  - Minimum time before first reminder after a commit.
-  - Cooldown after dismiss/snooze/"not now".
-  - Quiet hours support (Doc 06 Â§6.4).
-  - Sensitivity-based interval tuning (Relaxed / Balanced / Frequent).
 """
 
 from __future__ import annotations
@@ -31,16 +25,13 @@ from githelper.domain.models import (
 
 @dataclass(frozen=True)
 class TimeThresholds:
-    """Per-preset time intervals for the Time Engine.
+    """Per-preset time intervals for the Time Engine (in minutes)."""
 
-    All values in minutes.
-    """
-
-    min_time_before_first_reminder: float   # Minutes after last commit before first reminder.
-    cooldown_after_dismiss: float            # Cooldown after user clicks "Not now".
-    cooldown_after_snooze_15: float          # After 15-min snooze selection.
-    cooldown_after_snooze_60: float          # After 1-hour snooze selection.
-    cooldown_after_snooze_until_launch: float  # Effectively infinite until restart.
+    min_time_before_first_reminder: float
+    cooldown_after_dismiss: float
+    cooldown_after_snooze_15: float
+    cooldown_after_snooze_60: float
+    cooldown_after_snooze_until_launch: float
 
 
 _THRESHOLDS: dict[ReminderSensitivity, TimeThresholds] = {
@@ -67,10 +58,36 @@ _THRESHOLDS: dict[ReminderSensitivity, TimeThresholds] = {
     ),
 }
 
+_TIME_SLIDER_ANCHORS: tuple[tuple[int, float, float], ...] = (
+    (0, 120.0, 60.0),
+    (25, 90.0, 45.0),
+    (50, 45.0, 20.0),
+    (75, 30.0, 15.0),
+    (100, 20.0, 10.0),
+)
+
 
 def get_thresholds(sensitivity: ReminderSensitivity) -> TimeThresholds:
     """Return the threshold configuration for the given sensitivity preset."""
     return _THRESHOLDS[sensitivity]
+
+
+def get_thresholds_for_level(level: int) -> TimeThresholds:
+    """Interpolate TimeThresholds for a continuous 0..100 slider level."""
+    lv = max(0, min(100, int(level)))
+    for idx in range(len(_TIME_SLIDER_ANCHORS) - 1):
+        lv_a, first_a, cool_a = _TIME_SLIDER_ANCHORS[idx]
+        lv_b, first_b, cool_b = _TIME_SLIDER_ANCHORS[idx + 1]
+        if lv <= lv_b:
+            t = 0.0 if lv_b == lv_a else (lv - lv_a) / (lv_b - lv_a)
+            return TimeThresholds(
+                min_time_before_first_reminder=round(first_a + (first_b - first_a) * t, 1),
+                cooldown_after_dismiss=round(cool_a + (cool_b - cool_a) * t, 1),
+                cooldown_after_snooze_15=15.0,
+                cooldown_after_snooze_60=60.0,
+                cooldown_after_snooze_until_launch=float("inf"),
+            )
+    return _THRESHOLDS[ReminderSensitivity.FREQUENT]
 
 
 # ---------------------------------------------------------------------------
@@ -85,35 +102,18 @@ def evaluate(
     snooze_until: datetime | None,
     sensitivity: ReminderSensitivity = ReminderSensitivity.BALANCED,
     quiet_hours_enabled: bool = False,
-    quiet_hours_start: str = "20:00",
+    quiet_hours_start: str = "22:00",
     quiet_hours_end: str = "08:00",
+    sensitivity_level: int | None = None,
 ) -> TimeDecision:
-    """Evaluate whether now is an appropriate time to show a reminder.
+    """Evaluate whether now is an appropriate time to show a reminder."""
+    thresholds = (
+        get_thresholds_for_level(sensitivity_level)
+        if sensitivity_level is not None
+        else get_thresholds(sensitivity)
+    )
 
-    This is a pure function: same inputs always produce the same output.
-    `now` is injected, never read from the system clock.
-
-    Args:
-        now: The current time (injected for testability â€” Doc 08 Â§4 rule 4).
-        last_commit_time: When the last commit was made in this repo.
-            None if no commits during this session.
-        last_reminder_time: When the last reminder was shown/dismissed/snoozed.
-            None if no reminders have been shown.
-        snooze_until: If set, reminders are suppressed until this time.
-            None if no active snooze.
-        sensitivity: User's chosen reminder sensitivity preset.
-        quiet_hours_enabled: Whether quiet hours are active.
-        quiet_hours_start: Start of quiet hours in "HH:MM" format.
-        quiet_hours_end: End of quiet hours in "HH:MM" format.
-
-    Returns:
-        A TimeDecision indicating whether a reminder should be shown,
-        with cooldown and context information.
-    """
-    thresholds = get_thresholds(sensitivity)
-
-    # --- Check quiet hours ---
-    if quiet_hours_enabled and _in_quiet_hours(now, quiet_hours_start, quiet_hours_end):
+    if quiet_hours_enabled and is_in_quiet_hours(now, quiet_hours_start, quiet_hours_end):
         return TimeDecision(
             should_remind=False,
             cooldown_remaining_seconds=0.0,
@@ -122,7 +122,6 @@ def evaluate(
             in_quiet_hours=True,
         )
 
-    # --- Check active snooze ---
     if snooze_until is not None and now < snooze_until:
         remaining = (snooze_until - now).total_seconds()
         return TimeDecision(
@@ -133,7 +132,6 @@ def evaluate(
             in_quiet_hours=False,
         )
 
-    # --- Check minimum time since last commit ---
     minutes_since_commit = _minutes_since(now, last_commit_time)
     if minutes_since_commit < thresholds.min_time_before_first_reminder:
         remaining = (
@@ -147,7 +145,6 @@ def evaluate(
             in_quiet_hours=False,
         )
 
-    # --- Check cooldown since last reminder ---
     if last_reminder_time is not None:
         minutes_since_reminder = _minutes_since(now, last_reminder_time)
         cooldown = thresholds.cooldown_after_dismiss
@@ -161,10 +158,7 @@ def evaluate(
                 in_quiet_hours=False,
             )
 
-    # --- All time gates passed â†’ reminder is appropriate ---
-    # Build a human-readable time estimate for the reason line.
     time_desc = _format_duration(minutes_since_commit)
-
     return TimeDecision(
         should_remind=True,
         cooldown_remaining_seconds=0.0,
@@ -175,43 +169,47 @@ def evaluate(
 
 
 # ---------------------------------------------------------------------------
-# Internal Helpers
+# Internal Helpers & Quiet Hours
 # ---------------------------------------------------------------------------
 
 
 def _minutes_since(now: datetime, reference: datetime | None) -> float:
-    """Calculate minutes elapsed since reference time.
-
-    Returns a very large number if reference is None (treated as 'a long time ago').
-    """
+    """Calculate minutes elapsed since reference time."""
     if reference is None:
         return float("inf")
     delta = (now - reference).total_seconds()
     return max(0.0, delta / 60.0)
 
 
-def _in_quiet_hours(now: datetime, start_str: str, end_str: str) -> bool:
+def is_in_quiet_hours(now: datetime, start_str: str, end_str: str) -> bool:
     """Check whether `now` falls within the quiet hours window.
 
-    Handles overnight spans (e.g., 20:00 to 08:00) correctly.
+    Handles overnight wrap-around (e.g., 22:00 to 08:00) correctly.
+    Equal start and end (e.g., 00:00 to 00:00) represents a zero-length window
+    and NEVER silently blocks reminders all day.
     """
-    current_time = now.time()
-    start = time.fromisoformat(start_str)
-    end = time.fromisoformat(end_str)
+    try:
+        start = time.fromisoformat(start_str.strip())
+        end = time.fromisoformat(end_str.strip())
+    except ValueError:
+        return False
 
-    if start <= end:
-        # Same-day range (e.g., 09:00 to 17:00)
-        return start <= current_time <= end
-    else:
-        # Overnight range (e.g., 20:00 to 08:00)
-        return current_time >= start or current_time <= end
+    if start == end:
+        return False
+
+    current_time = now.time()
+    if start < end:
+        return start <= current_time < end
+    return current_time >= start or current_time < end
+
+
+def _in_quiet_hours(now: datetime, start_str: str, end_str: str) -> bool:
+    """Backward-compatible alias for is_in_quiet_hours."""
+    return is_in_quiet_hours(now, start_str, end_str)
 
 
 def _format_duration(minutes: float) -> str:
-    """Format a duration in minutes into a human-readable string.
-
-    Examples: '25 min', '1.5 hrs', '3 hrs'
-    """
+    """Format a duration in minutes into a human-readable string."""
     if minutes == float("inf"):
         return "a long time"
     if minutes < 60:

@@ -1,7 +1,7 @@
-"""Commit Popup (Reminder dialog).
+"""Commit & Push Reminder Popup (Push Now Dialog).
 
-Non-modal screen-corner notification shown when meaningful uncommitted work is at risk
-(Doc 06 §4). Provides quick-commit and snooze actions without stealing focus.
+Non-modal notification shown when meaningful uncommitted work or pending commits
+exist (Doc 06 §4). Implements the 'Push Now' guided workflow.
 """
 
 from __future__ import annotations
@@ -22,14 +22,16 @@ from PySide6.QtWidgets import (
 )
 
 from githelper.domain.models import ChangeStateSummary, PopupPosition, ReminderDecision
+from githelper.ui.theme_manager import get_current_tokens
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 class ReminderDialog(QDialog):
-    """Corner popup reminding the user to commit uncommitted changes."""
+    """Corner popup reminding the user that work is ready to push with 'Push Now' action."""
 
+    push_now_requested = Signal(object)  # (repo_path: Path)
     commit_requested = Signal(object, str, bool)  # (repo_path: Path, message: str, push_after: bool)
     snooze_requested = Signal(object)  # (repo_path: Path)
     dismiss_requested = Signal(object)  # (repo_path: Path)
@@ -67,56 +69,34 @@ class ReminderDialog(QDialog):
 
     def _setup_ui(self) -> None:
         """Construct the popup visual layout."""
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #2b2d30;
-                color: #dfe1e5;
-                border: 1px solid #4e5157;
+        t = get_current_tokens()
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {t.bg_card};
+                color: {t.text_primary};
+                border: {max(1, t.border_width)}px solid {t.border_focus};
                 border-radius: 8px;
-            }
-            QLabel {
-                color: #dfe1e5;
-            }
-            QLineEdit {
-                background-color: #1e1f22;
-                color: #ffffff;
-                border: 1px solid #5c616c;
-                border-radius: 4px;
-                padding: 6px;
-                font-size: 13px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #3574f0;
-            }
-            QPushButton {
-                background-color: #3e434c;
-                color: #ffffff;
-                border: 1px solid #5c616c;
-                border-radius: 4px;
-                padding: 5px 12px;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: #4e535e;
-            }
-            QPushButton#primaryBtn {
-                background-color: #3574f0;
-                border: 1px solid #3574f0;
+            }}
+            QLabel {{
+                color: {t.text_primary};
+                background: transparent;
+            }}
+            QPushButton#primaryBtn {{
+                background-color: {t.accent};
+                color: {t.accent_fg};
+                border: {t.border_width}px solid {t.border_focus};
                 font-weight: bold;
-            }
-            QPushButton#primaryBtn:hover {
-                background-color: #3068d9;
-            }
-            QPushButton#closeBtn {
+            }}
+            QPushButton#closeBtn {{
                 background-color: transparent;
                 border: none;
-                color: #9aa0a6;
+                color: {t.text_muted};
                 font-weight: bold;
                 font-size: 14px;
-            }
-            QPushButton#closeBtn:hover {
-                color: #ffffff;
-            }
+            }}
+            QPushButton#closeBtn:hover {{
+                color: {t.text_primary};
+            }}
         """)
 
         main_layout = QVBoxLayout(self)
@@ -127,7 +107,7 @@ class ReminderDialog(QDialog):
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
 
-        title_lbl = QLabel(f"🛡️ GitHelper — {self.repo_path.name}")
+        title_lbl = QLabel("🛡️ GitHelper")
         title_font = title_lbl.font()
         title_font.setBold(True)
         title_font.setPointSize(11)
@@ -145,38 +125,31 @@ class ReminderDialog(QDialog):
 
         main_layout.addLayout(header_layout)
 
-        # Reason Text
-        reason_text = self.decision.reason_text or "Uncommitted changes detected."
-        reason_lbl = QLabel(reason_text)
-        reason_lbl.setStyleSheet("color: #f2c94c; font-weight: 500;")
-        reason_lbl.setWordWrap(True)
-        main_layout.addWidget(reason_lbl)
+        # Main Reminder Message
+        msg_lbl = QLabel("This repository has work ready to push — Push Now")
+        msg_lbl.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
+        msg_lbl.setWordWrap(True)
+        main_layout.addWidget(msg_lbl)
+
+        repo_lbl = QLabel(f"Repository: <b>{self.repo_path.name}</b>")
+        repo_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        main_layout.addWidget(repo_lbl)
 
         # Metrics Line
-        if self.show_metrics:
-            metrics_str = f"📊 {self.summary.files_changed} files changed (+{self.summary.lines_added} / -{self.summary.lines_removed})"
+        if self.show_metrics and self.summary:
+            metrics_str = f"📊 {self.summary.files_changed} file{'s' if self.summary.files_changed != 1 else ''} changed (+{self.summary.lines_added} / -{self.summary.lines_removed})"
             metrics_lbl = QLabel(metrics_str)
-            metrics_lbl.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+            metrics_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
             main_layout.addWidget(metrics_lbl)
-
-        # Commit Message Input
-        self._msg_input = QLineEdit(self)
-        self._msg_input.setPlaceholderText("Commit message (e.g. WIP: update feature)")
-        self._msg_input.returnPressed.connect(self._on_commit)
-        main_layout.addWidget(self._msg_input)
 
         # Action Buttons Row
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(6)
 
-        self._commit_btn = QPushButton("Commit", self)
-        self._commit_btn.setObjectName("primaryBtn")
-        self._commit_btn.clicked.connect(self._on_commit)
-        btn_layout.addWidget(self._commit_btn)
-
-        self._push_btn = QPushButton("Commit & Push", self)
-        self._push_btn.clicked.connect(self._on_commit_and_push)
-        btn_layout.addWidget(self._push_btn)
+        self._push_now_btn = QPushButton("🚀 Push Now", self)
+        self._push_now_btn.setObjectName("primaryBtn")
+        self._push_now_btn.clicked.connect(self._on_push_now)
+        btn_layout.addWidget(self._push_now_btn)
 
         btn_layout.addStretch()
 
@@ -190,6 +163,10 @@ class ReminderDialog(QDialog):
 
         main_layout.addLayout(btn_layout)
 
+        # Optional hidden input for backward compatibility
+        self._msg_input = QLineEdit(self)
+        self._msg_input.setVisible(False)
+
         # Escape shortcut to dismiss
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._on_dismiss)
 
@@ -201,8 +178,8 @@ class ReminderDialog(QDialog):
 
         avail = screen.availableGeometry()
         self.adjustSize()
-        w = max(self.width(), 400)
-        h = max(self.height(), 160)
+        w = max(self.width(), 380)
+        h = max(self.height(), 150)
         self.resize(w, h)
 
         margin = 16
@@ -215,16 +192,15 @@ class ReminderDialog(QDialog):
 
         self.move(x, y)
 
-    def _on_commit(self) -> None:
-        """Commit changes without pushing."""
-        msg = self._msg_input.text().strip() or f"Auto-save: {self.repo_path.name} updates"
-        self.commit_requested.emit(self.repo_path, msg, False)
+    def _on_push_now(self) -> None:
+        """Activate GitHelper to review and confirm push."""
+        self.push_now_requested.emit(self.repo_path)
         self.accept()
 
-    def _on_commit_and_push(self) -> None:
-        """Commit changes and immediately push."""
-        msg = self._msg_input.text().strip() or f"Auto-save: {self.repo_path.name} updates"
-        self.commit_requested.emit(self.repo_path, msg, True)
+    def _on_commit(self, push_after: bool = False) -> None:
+        """Trigger direct commit with optional push."""
+        msg = self._msg_input.text().strip()
+        self.commit_requested.emit(self.repo_path, msg, push_after)
         self.accept()
 
     def _on_snooze(self) -> None:

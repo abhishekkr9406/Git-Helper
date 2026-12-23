@@ -127,7 +127,10 @@ class TestStateStore:
         """Verify save and load for app settings."""
         # Load defaults
         default_settings = store.load_settings()
-        assert default_settings.start_at_login is True
+        assert default_settings.start_at_login is False
+        assert default_settings.start_minimized is False
+        assert default_settings.quiet_hours_start == "22:00"
+        assert default_settings.quiet_hours_end == "08:00"
         assert default_settings.reminder_sensitivity == ReminderSensitivity.BALANCED
 
         # Change and save

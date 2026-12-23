@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -27,6 +27,7 @@ from githelper.domain.models import (
     ReminderDecision,
     RepositoryRecord,
     RepoStatus,
+    RiskLevel,
     SnapshotMetadata,
 )
 from githelper.git_integration import git_client
@@ -37,6 +38,7 @@ from githelper.persistence.state_store import StateStore
 from githelper.snapshot.snapshot_manager import SnapshotManager
 from githelper.stable_compare.compare_service import CompareService
 from githelper.stable_compare.stable_manager import StableManager
+from githelper.system_state import power_listener
 from githelper.system_state.platform import startup_manager
 from githelper.system_state.session_listener import SessionListener
 from githelper.ui.dialogs.commit_push_dialog import CommitPushDialog
@@ -109,6 +111,9 @@ class Orchestrator(QObject):
         self._tray_icon: GitHelperTrayIcon | None = None
         self._main_window: MainWindow | None = None
         self._active_reminder_dialogs: dict[str, ReminderDialog] = {}
+        self._latest_summaries: dict[Path, ChangeStateSummary] = {}
+        self._background_tick_timer: QTimer | None = None
+        self._low_battery_notified = False
         self._is_shutting_down = False
 
         self._wire_events()
@@ -135,11 +140,15 @@ class Orchestrator(QObject):
             return []
         return [r.path for r in self._repositories_map.values()]
 
+
     def run(self, argv: Sequence[str] | None = None) -> int:
         """Launch the application event loop."""
+        args_list = list(argv or sys.argv)
+        launched_silent = any(arg in ("--autostart", "--minimized") for arg in args_list[1:])
+
         app = QApplication.instance()
         if not isinstance(app, QApplication):
-            app = QApplication(list(argv or sys.argv))
+            app = QApplication(args_list)
 
         app.setQuitOnLastWindowClosed(False)
         app.setApplicationName("GitHelper")
@@ -148,14 +157,21 @@ class Orchestrator(QObject):
 
         # Single Instance Check
         self.single_instance = SingleInstanceManager()
-        if not self.single_instance.is_primary_instance():
-            logger.info("Secondary instance launched. Activated existing instance and exiting.")
+        if not self.single_instance.is_primary_instance(activate_if_running=not launched_silent):
+            logger.info("Secondary instance launched. Handled single-instance check and exiting.")
             return 0
 
         self.single_instance.activation_requested.connect(self.show_main_window)
 
+        # Sync start_at_login state with actual Windows Registry entry on startup
+        if os.name == "nt":
+            actual_autostart = startup_manager.is_autostart_enabled()
+            if self.settings.start_at_login != actual_autostart:
+                self.settings.start_at_login = actual_autostart
+                self.state_store.save_settings(self.settings)
+
         # Apply Unified Theme
-        apply_theme(app)
+        apply_theme(app, self.settings.theme_mode)
 
         res_dir = Path(__file__).resolve().parent.parent.parent.parent / "resources"
         meipass = getattr(sys, "_MEIPASS", None)
@@ -197,10 +213,11 @@ class Orchestrator(QObject):
 
         self._tray_icon.show()
 
-        if not self.settings.start_minimized:
+        # Silent tray startup when launched with --autostart / --minimized
+        if not launched_silent and not self.settings.start_minimized:
             self._main_window.show()
 
-        if self.settings.show_notifications:
+        if not launched_silent and self.settings.show_notifications and self.settings.start_minimized:
             self._tray_icon.showMessage(
                 "GitHelper",
                 "GitHelper is running in the system tray.",
@@ -219,6 +236,12 @@ class Orchestrator(QObject):
         self.repository_monitor.update_repositories(self._get_active_repo_paths())
         self.snapshot_manager.start()
         self.snapshot_manager.update_repositories(self._get_active_repo_paths())
+
+        # Periodic 60s timer for custom triggers and battery health reminders
+        self._background_tick_timer = QTimer(self)
+        self._background_tick_timer.setInterval(60_000)
+        self._background_tick_timer.timeout.connect(self._on_background_tick)
+        self._background_tick_timer.start()
 
         logger.info("GitHelper started successfully.")
         return app.exec()
@@ -257,10 +280,12 @@ class Orchestrator(QObject):
         if self.settings.monitoring_paused:
             return
 
+        self._latest_summaries[repo_path] = summary
         now = datetime.now(UTC)
         risk_assessment = risk_engine.evaluate(
             change_state=summary,
             sensitivity=self.settings.reminder_sensitivity,
+            sensitivity_level=self.settings.reminder_sensitivity_level,
         )
 
         unpushed_count = 0
@@ -279,6 +304,7 @@ class Orchestrator(QObject):
             quiet_hours_enabled=self.settings.quiet_hours_enabled,
             quiet_hours_start=self.settings.quiet_hours_start,
             quiet_hours_end=self.settings.quiet_hours_end,
+            sensitivity_level=self.settings.reminder_sensitivity_level,
         )
 
         reminder_decision = reminder_scheduler.evaluate(
@@ -290,9 +316,9 @@ class Orchestrator(QObject):
         if summary.is_clean:
             repo.status = RepoStatus.IDLE
         else:
-            if reminder_decision.should_show:
+            if reminder_decision.should_show and self.settings.enable_smart_reminders:
                 repo.status = RepoStatus.REMINDER
-            elif risk_assessment.level == risk_engine.RiskLevel.HIGH:
+            elif risk_assessment.level == RiskLevel.HIGH:
                 repo.status = RepoStatus.RISK_DETECTED
             else:
                 repo.status = RepoStatus.MONITORING
@@ -302,8 +328,62 @@ class Orchestrator(QObject):
             if self._tray_icon:
                 self._tray_icon.set_repositories(list(self._repositories_map.values()))
 
-        if reminder_decision.should_show and old_status != RepoStatus.REMINDER:
+        if (
+            self.settings.enable_smart_reminders
+            and reminder_decision.should_show
+            and old_status != RepoStatus.REMINDER
+        ):
             self.event_bus.reminder_triggered.emit(repo_path, reminder_decision, summary)
+
+    def _on_background_tick(self) -> None:
+        """Periodic check for custom reminder triggers and low-battery warnings."""
+        if self.settings.monitoring_paused:
+            return
+
+        now = datetime.now(UTC)
+
+        # 1. Custom triggers (gated by quiet hours and per-trigger cooldowns)
+        triggers = self.state_store.load_custom_triggers()
+        if triggers:
+            fired = reminder_scheduler.evaluate_custom_triggers(
+                triggers=triggers,
+                now=now,
+                repo_summaries=self._latest_summaries,
+                settings=self.settings,
+            )
+            for trig, target_path, message in fired:
+                trig.last_triggered_at = now
+                self.state_store.save_custom_trigger(trig)
+                if self.settings.show_notifications and self._tray_icon:
+                    self._tray_icon.show_toast_notification(
+                        f"GitHelper — {trig.name}",
+                        message,
+                    )
+                if target_path is not None:
+                    summary = self._latest_summaries.get(target_path, ChangeStateSummary(is_clean=False))
+                    decision = ReminderDecision(should_show=True, reason_text=message)
+                    self.event_bus.reminder_triggered.emit(target_path, decision, summary)
+
+        # 2. Low battery (< 20%) warning
+        if self.settings.enable_battery_reminders:
+            bat = power_listener.get_battery_state()
+            if bat is not None and bat.is_critical:
+                if not self._low_battery_notified:
+                    self._low_battery_notified = True
+                    in_quiet = (
+                        self.settings.quiet_hours_enabled
+                        and time_engine.is_in_quiet_hours(
+                            now, self.settings.quiet_hours_start, self.settings.quiet_hours_end
+                        )
+                    )
+                    dirty_count = sum(1 for s in self._latest_summaries.values() if not s.is_clean)
+                    if dirty_count > 0 and not in_quiet and self.settings.show_notifications and self._tray_icon:
+                        self._tray_icon.show_toast_notification(
+                            "GitHelper — Low Battery",
+                            f"Battery is at {int(bat.percent)}% and {dirty_count} repository(s) have unsaved changes. Consider committing & pushing now.",
+                        )
+            else:
+                self._low_battery_notified = False
 
     # ---------------------------------------------------------------------------
     # Reminders & Dialogs
@@ -327,13 +407,22 @@ class Orchestrator(QObject):
         decision: ReminderDecision,
         summary: ChangeStateSummary,
     ) -> None:
-        """Display the non-blocking commit reminder popup."""
+        """Display the non-blocking commit reminder popup with Push Now action."""
         key = str(repo_path.resolve())
         if key in self._active_reminder_dialogs:
             dlg = self._active_reminder_dialogs[key]
             dlg.raise_()
             dlg.activateWindow()
             return
+
+        # Show desktop toast notification if enabled
+        if self.settings.show_notifications and self._tray_icon:
+            repo_rec = self._repositories_map.get(key, None)
+            display = repo_rec.display_name if repo_rec else repo_path.name
+            self._tray_icon.show_toast_notification(
+                "GitHelper",
+                f"This repository has work ready to push — Push Now\nRepository: {display}",
+            )
 
         dialog = ReminderDialog(
             repo_path=repo_path,
@@ -343,12 +432,26 @@ class Orchestrator(QObject):
             show_metrics=self.settings.show_metrics_in_popup,
         )
 
+        dialog.push_now_requested.connect(self.handle_push_now)
         dialog.commit_requested.connect(lambda p, m, push: self.show_commit_push_dialog(p))
         dialog.snooze_requested.connect(lambda p: self._handle_snooze(p, 15))
         dialog.dismiss_requested.connect(self._handle_dismiss)
 
         self._active_reminder_dialogs[key] = dialog
         dialog.show()
+
+    def handle_push_now(self, repo_path: Path) -> None:
+        """Execute Push Now workflow: activate window, switch repo context, show pending work."""
+        key = str(repo_path.resolve())
+        if key in self._active_reminder_dialogs:
+            self._active_reminder_dialogs[key].close()
+            self._active_reminder_dialogs.pop(key, None)
+
+        if self._main_window:
+            self._main_window.select_repository_by_path(repo_path)
+            self._main_window.show()
+            self._main_window.raise_()
+            self._main_window.activateWindow()
 
     def _handle_snooze(self, repo_path: Path, minutes: int) -> None:
         """Apply snooze cooldown."""
@@ -372,6 +475,7 @@ class Orchestrator(QObject):
             if self._tray_icon:
                 self._tray_icon.set_repositories(list(self._repositories_map.values()))
 
+
     def _handle_reminder_closed(self, repo_path: Path) -> None:
         """Clean up closed reminder dialog reference."""
         key = str(repo_path.resolve())
@@ -389,6 +493,7 @@ class Orchestrator(QObject):
         """Display recovery dialog."""
         dialog = SnapshotRecoveryDialog(metadata=metadata)
         dialog.restore_requested.connect(lambda sid, _rp: self.snapshot_manager.restore_snapshot(sid))
+        dialog.export_requested.connect(self.snapshot_manager.export_snapshot)
         dialog.discard_requested.connect(lambda sid: self.snapshot_manager.discard_snapshot(sid))
         dialog.exec()
 
@@ -481,12 +586,15 @@ class Orchestrator(QObject):
         if key in self._repositories_map:
             return
 
+        is_git = git_client.is_git_repository(repo_path)
         record = RepositoryRecord(
             path=repo_path,
             display_name=repo_path.name,
             status=RepoStatus.IDLE,
-            stable_marker=self.stable_manager.get_marker(repo_path),
+            stable_marker=self.stable_manager.get_marker(repo_path) if is_git else None,
+            is_git_repo=is_git,
         )
+
 
         self.state_store.save_repository(record)
         self._repositories_map[key] = record
@@ -551,6 +659,14 @@ class Orchestrator(QObject):
 
     def _on_system_shutdown(self) -> None:
         """Signal from SessionListener on OS shutdown."""
+        if self.settings.enable_shutdown_reminders:
+            dirty = [p for p, s in self._latest_summaries.items() if not s.is_clean]
+            if dirty and self._tray_icon and self.settings.show_notifications:
+                with contextlib.suppress(Exception):
+                    self._tray_icon.show_toast_notification(
+                        "GitHelper — Unsaved Work Warning",
+                        f"{len(dirty)} repository(s) still have uncommitted changes before shutdown.",
+                    )
         self.event_bus.system_shutdown_detected.emit("OS Shutdown")
 
     def _on_system_sleep(self) -> None:
@@ -573,6 +689,9 @@ class Orchestrator(QObject):
         self._is_shutting_down = True
 
         logger.info("GitHelper shutting down...")
+
+        if self._background_tick_timer:
+            self._background_tick_timer.stop()
 
         # 1. Close single-instance socket
         if self.single_instance:

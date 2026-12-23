@@ -110,23 +110,30 @@ class TestDomainModels:
     def test_app_settings_defaults(self) -> None:
         """Verify AppSettings default preset values."""
         settings = AppSettings()
-        assert settings.start_at_login is True
-        assert settings.start_minimized is True
+        assert settings.start_at_login is False
+        assert settings.start_minimized is False
         assert settings.show_notifications is True
         assert settings.confirm_commit_push is True
         assert settings.warn_risky_operations is True
         assert settings.show_tray_status_dot is True
         assert settings.popup_position == PopupPosition.BOTTOM_RIGHT
         assert settings.reminder_sensitivity == ReminderSensitivity.BALANCED
+        assert settings.reminder_sensitivity_level == 50
         assert settings.quiet_hours_enabled is False
+        assert settings.quiet_hours_start == "22:00"
+        assert settings.quiet_hours_end == "08:00"
         assert settings.snapshot_retention_days == 7
-        assert settings.theme_mode == ThemeMode.SYSTEM
+        assert settings.theme_mode == ThemeMode.DARK
+        assert settings.github_disconnected is False
 
     def test_theme_mode_enum(self) -> None:
         """Verify ThemeMode enum values."""
         assert ThemeMode.SYSTEM.value == "system"
         assert ThemeMode.LIGHT.value == "light"
         assert ThemeMode.DARK.value == "dark"
+        assert ThemeMode.MIDNIGHT.value == "midnight"
+        assert ThemeMode.HIGH_CONTRAST_DARK.value == "high_contrast_dark"
+        assert ThemeMode.HIGH_CONTRAST_LIGHT.value == "high_contrast_light"
 
     def test_remote_info_and_preflight(self) -> None:
         """Verify RemoteInfo and PreflightCheckResult creation."""

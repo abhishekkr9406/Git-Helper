@@ -22,31 +22,41 @@ def test_github_service_status_not_connected(tmp_path: Path) -> None:
 
 
 def test_github_service_connect_and_disconnect(tmp_path: Path) -> None:
-    """Verify connect_with_token and disconnect."""
+    """Verify connect_with_token (via keyring) and persistent disconnect."""
     db_path = tmp_path / "test.db"
     store = StateStore(db_path)
     service = GitHubService(store)
+    vault: dict[str, str] = {}
 
-    with patch.object(service, "verify_token", return_value=(True, "octocat", "")):
+    with (
+        patch.object(service, "_set_keyring_token", side_effect=lambda t: vault.__setitem__("tok", t) or True),
+        patch.object(service, "_get_keyring_token", side_effect=lambda: vault.get("tok", "")),
+        patch.object(service, "_delete_keyring_token", side_effect=lambda: vault.pop("tok", None)),
+        patch.object(service, "verify_token", return_value=(True, "octocat", "")),
+    ):
         ok, user, _msg = service.connect_with_token("fake_token_123")
         assert ok is True
         assert user == "octocat"
 
-        # Check persisted
+        # Token is saved in keyring, never plaintext SQLite
         settings = store.load_settings()
-        assert settings.github_token == "fake_token_123"
+        assert settings.github_token == ""
         assert settings.github_username == "octocat"
+        assert settings.github_disconnected is False
+        assert vault.get("tok") == "fake_token_123"
 
         # Check get_connection_status
         status = service.get_connection_status()
         assert status.is_connected is True
         assert status.username == "octocat"
 
-        # Disconnect
+        # Disconnect persists flag and deletes keyring token
         service.disconnect()
         settings_after = store.load_settings()
         assert settings_after.github_token == ""
         assert settings_after.github_username == ""
+        assert settings_after.github_disconnected is True
+        assert "tok" not in vault
 
 
 def test_github_service_detect_gh_cli(tmp_path: Path) -> None:

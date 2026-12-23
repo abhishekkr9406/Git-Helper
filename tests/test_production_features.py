@@ -1,0 +1,1191 @@
+"""Comprehensive production regression tests for GitHelper final release."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from githelper.app.orchestrator import Orchestrator
+from githelper.diagnostics.log_config import SecretRedactionFilter, redact_secrets
+from githelper.domain import reminder_scheduler, risk_engine, time_engine
+from githelper.domain.models import (
+    AppSettings,
+    ChangeStateSummary,
+    CustomReminderTrigger,
+    CustomTriggerType,
+    ReminderSensitivity,
+    RepositoryRecord,
+)
+from githelper.git_integration import git_client
+from githelper.git_integration.github_service import GitHubConnectionStatus, GitHubService
+from githelper.persistence.state_store import StateStore
+from githelper.system_state.platform import recuva_helper
+from githelper.ui.main_window import MainWindow
+from githelper.ui.theme_manager import get_stylesheet
+
+
+def _init_repo_with_remote(tmp_path: Path, name: str = "proj") -> tuple[Path, Path]:
+    bare = tmp_path / f"{name}_remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+    repo = tmp_path / name
+    subprocess.run(["git", "clone", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(repo), check=True)
+
+    (repo / "README.md").write_text("# Hello\n")
+    git_client.commit(repo, "Initial commit", push_after=True)
+    return repo, bare
+
+
+# ---------------------------------------------------------------------------
+# 1. Startup, Silent Autostart & Initial View Behavior
+# ---------------------------------------------------------------------------
+
+
+def test_autostart_flag_starts_silently_without_main_window(tmp_path: Path) -> None:
+    """Launching with --autostart or --minimized keeps MainWindow hidden."""
+    app = QApplication.instance() or QApplication([])
+    db_path = tmp_path / "clean.db"
+
+    with patch("githelper.app.orchestrator.get_default_data_dir", return_value=tmp_path), \
+         patch("githelper.app.orchestrator.startup_manager.is_autostart_enabled", return_value=False), \
+         patch("githelper.app.orchestrator.SingleInstanceManager.is_primary_instance", return_value=True), \
+         patch("githelper.ui.tray_icon.GitHelperTrayIcon.show"), \
+         patch("githelper.ui.tray_icon.GitHelperTrayIcon.showMessage") as mock_msg, \
+         patch.object(app, "exec", return_value=0):
+        orch = Orchestrator(db_path=db_path)
+        rc = orch.run(["GitHelper.exe", "--autostart"])
+        assert rc == 0
+        assert orch._main_window is not None
+        assert orch._main_window.isVisible() is False
+        mock_msg.assert_not_called()
+        orch.shutdown()
+
+
+def test_clean_user_initial_view_hides_files_to_save_and_shows_welcome(tmp_path: Path) -> None:
+    """On a clean DB with no repos, MainWindow shows welcome state and hides Files to Save."""
+    _ = QApplication.instance() or QApplication([])
+    store = StateStore(tmp_path / "fresh.db")
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        win.show()
+        QApplication.processEvents()
+
+        assert win.welcome_card.isVisible() is True
+        assert win.repo_work_tabs.isVisible() is False
+        assert win.files_list.isVisible() is False
+        assert win.repo_combo.count() == 0
+        win.close()
+
+
+def test_clean_repo_collapses_files_list_with_empty_state(tmp_path: Path) -> None:
+    """Selected repo with no changes displays clean empty state instead of forcing Files list."""
+    _ = QApplication.instance() or QApplication([])
+    repo, _ = _init_repo_with_remote(tmp_path, "clean_repo")
+    store = StateStore(tmp_path / "db.db")
+    store.save_repository(RepositoryRecord(path=repo, display_name=repo.name))
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        win.show()
+        QApplication.processEvents()
+
+        assert win.welcome_card.isVisible() is False
+        assert win.files_list.isVisible() is False
+        assert "clean" in win.files_empty_label.text().lower()
+        assert "Remote: origin" in win.repo_info_remote.text()
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Reminders: Sensitivity Slider, Quiet Hours Wrap-Around & Custom Triggers
+# ---------------------------------------------------------------------------
+
+
+def test_sensitivity_slider_mapping_and_live_thresholds() -> None:
+    """Slider values 0..100 map cleanly to presets and numeric thresholds."""
+    assert risk_engine.sensitivity_from_slider(10) == ReminderSensitivity.RELAXED
+    assert risk_engine.sensitivity_from_slider(50) == ReminderSensitivity.BALANCED
+    assert risk_engine.sensitivity_from_slider(90) == ReminderSensitivity.FREQUENT
+
+    label_low, lines_low, mins_low = risk_engine.describe_sensitivity_level(25)
+    label_bal, lines_bal, mins_bal = risk_engine.describe_sensitivity_level(50)
+    label_hi, lines_hi, mins_hi = risk_engine.describe_sensitivity_level(100)
+
+    assert "Relaxed" in label_low
+    assert "Balanced" in label_bal
+    assert "Frequent" in label_hi
+    assert lines_low > lines_bal > lines_hi
+    assert mins_low > mins_bal > mins_hi
+
+    t_low = time_engine.get_thresholds_for_level(25)
+    t_hi = time_engine.get_thresholds_for_level(100)
+    assert t_low.min_time_before_first_reminder > t_hi.min_time_before_first_reminder
+
+
+def test_quiet_hours_overnight_wrap_around_and_equal_bounds() -> None:
+    """22:00-08:00 blocks overnight; equal start/end (00:00-00:00) NEVER blocks all day."""
+    # 22:00 to 08:00 overnight checks
+    assert time_engine.is_in_quiet_hours(datetime(2026, 12, 22, 22, 0), "22:00", "08:00") is True
+    assert time_engine.is_in_quiet_hours(datetime(2026, 12, 22, 23, 45), "22:00", "08:00") is True
+    assert time_engine.is_in_quiet_hours(datetime(2026, 12, 23, 7, 59), "22:00", "08:00") is True
+    assert time_engine.is_in_quiet_hours(datetime(2026, 12, 23, 8, 0), "22:00", "08:00") is False
+    assert time_engine.is_in_quiet_hours(datetime(2026, 12, 22, 14, 30), "22:00", "08:00") is False
+
+    # Equal start and end MUST NEVER silently block reminders all day
+    for hour in (0, 8, 12, 18, 23):
+        assert time_engine.is_in_quiet_hours(datetime(2026, 12, 22, hour, 0), "00:00", "00:00") is False
+        assert time_engine.is_in_quiet_hours(datetime(2026, 12, 22, hour, 0), "09:00", "09:00") is False
+
+
+def test_legacy_zero_quiet_hours_healed_on_load(tmp_path: Path) -> None:
+    """Saved 00:00-00:00 quiet hours from older builds heal to 22:00-08:00."""
+    store = StateStore(tmp_path / "legacy.db")
+    s = AppSettings(quiet_hours_start="00:00", quiet_hours_end="00:00")
+    store.save_settings(s)
+    loaded = store.load_settings()
+    assert loaded.quiet_hours_start == "22:00"
+    assert loaded.quiet_hours_end == "08:00"
+
+
+def test_custom_reminder_triggers_persistence_and_gate(tmp_path: Path) -> None:
+    """Custom triggers persist in SQLite and respect quiet hours and cooldowns."""
+    store = StateStore(tmp_path / "triggers.db")
+    trig_interval = CustomReminderTrigger(
+        trigger_id="t1",
+        name="30-min check",
+        trigger_type=CustomTriggerType.INTERVAL_UNSAVED,
+        threshold_value=30,
+        message="Save your work!",
+        enabled=True,
+    )
+    trig_files = CustomReminderTrigger(
+        trigger_id="t2",
+        name="Many files",
+        trigger_type=CustomTriggerType.FILE_COUNT,
+        threshold_value=5,
+        enabled=True,
+    )
+    trig_daily = CustomReminderTrigger(
+        trigger_id="t3",
+        name="Daily backup",
+        trigger_type=CustomTriggerType.DAILY_TIME,
+        time_of_day="18:00",
+        enabled=True,
+    )
+    for t in (trig_interval, trig_files, trig_daily):
+        store.save_custom_trigger(t)
+
+    loaded = store.load_custom_triggers()
+    assert len(loaded) == 3
+
+    repo_path = tmp_path / "repo"
+    summaries = {repo_path: ChangeStateSummary(files_changed=6, is_clean=False)}
+    settings = AppSettings(quiet_hours_enabled=True, quiet_hours_start="22:00", quiet_hours_end="08:00")
+
+    # Suppressed during quiet hours (23:00 local)
+    now_quiet = datetime(2026, 12, 22, 23, 0, tzinfo=UTC).astimezone().replace(hour=23, minute=0)
+    fired_quiet = reminder_scheduler.evaluate_custom_triggers(loaded, now_quiet, summaries, settings)
+    assert fired_quiet == []
+
+    # Active outside quiet hours at 18:01 local
+    now_active = now_quiet.replace(hour=18, minute=1)
+    fired = reminder_scheduler.evaluate_custom_triggers(loaded, now_active, summaries, settings)
+    fired_ids = {t.trigger_id for t, _, _ in fired}
+    assert fired_ids == {"t1", "t2", "t3"}
+
+    # Anti-spam cooldown: immediately re-evaluating after stamping last_triggered_at fires nothing
+    for t in loaded:
+        t.last_triggered_at = now_active
+    assert reminder_scheduler.evaluate_custom_triggers(loaded, now_active + timedelta(minutes=2), summaries, settings) == []
+
+    # Delete trigger
+    store.delete_custom_trigger("t2")
+    assert len(store.load_custom_triggers()) == 2
+
+
+# ---------------------------------------------------------------------------
+# 3. Recuva Path Detection (Optional External Add-on, Zero Bundling)
+# ---------------------------------------------------------------------------
+
+
+def test_recuva_path_detection_and_ui_toggle(tmp_path: Path) -> None:
+    """Detect Recuva from custom/standard path and toggle Launch vs Download button."""
+    _ = QApplication.instance() or QApplication([])
+
+    fake_recuva = tmp_path / "Recuva" / "recuva64.exe"
+    fake_recuva.parent.mkdir(parents=True)
+    fake_recuva.write_bytes(b"MZ")
+
+    assert recuva_helper.RECUVA_DOWNLOAD_URL == "https://www.ccleaner.com/recuva/download"
+    assert recuva_helper.detect_recuva_executable(str(fake_recuva)) == fake_recuva
+
+    with patch("githelper.system_state.platform.recuva_helper.get_standard_recuva_paths", return_value=[]), \
+         patch("shutil.which", return_value=None):
+        assert recuva_helper.detect_recuva_executable("") is None
+
+    store = StateStore(tmp_path / "rec.db")
+    gh = GitHubService(store)
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        with patch("githelper.system_state.platform.recuva_helper.detect_recuva_executable", return_value=None):
+            win._refresh_recuva_status()
+            assert "Not installed" in win.recuva_status_label.text()
+            assert win.recuva_get_btn.isHidden() is False
+            assert win.recuva_launch_btn.isHidden() is True
+
+        with patch("githelper.system_state.platform.recuva_helper.detect_recuva_executable", return_value=fake_recuva):
+            win._refresh_recuva_status()
+            assert "Installed" in win.recuva_status_label.text()
+            assert win.recuva_launch_btn.isHidden() is False
+            assert win.recuva_get_btn.isHidden() is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Chrome-Style Account Icon, Settings Tabs, Real Username & Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_top_right_account_badge_and_settings_tabs(tmp_path: Path) -> None:
+    """Account badge updates status and Manage Account jumps to Settings -> Account."""
+    _ = QApplication.instance() or QApplication([])
+    store = StateStore(tmp_path / "acc.db")
+    gh = GitHubService(store)
+
+    connected_status = GitHubConnectionStatus(
+        is_connected=True,
+        username="realdev",
+        auth_method="Browser / Personal Token",
+        message="OK",
+    )
+    with patch.object(gh, "get_connection_status", return_value=connected_status):
+        win = MainWindow(state_store=store, github_service=gh)
+        assert win.settings_tabs.count() == 3
+        assert win.settings_tabs.tabText(0) == "General"
+        assert win.settings_tabs.tabText(1) == "Appearance"
+        assert win.settings_tabs.tabText(2) == "Account"
+        assert win.account_badge.avatar_btn._initial == "R"
+        assert "@realdev" in win.gh_account_label.text()
+
+        win.show_section("reminders")
+        assert win.content_stack.currentIndex() == 1
+
+        win.account_badge.manage_account_requested.emit()
+        assert win.content_stack.currentIndex() == 3
+        assert win.settings_tabs.currentIndex() == 2
+        win.close()
+
+
+def test_ssh_auth_never_returns_placeholder_ssh_user(tmp_path: Path) -> None:
+    """Failed SSH authentication must NEVER return synthetic '@SSH User'."""
+    store = StateStore(tmp_path / "ssh.db")
+    gh = GitHubService(store)
+
+    fake_res = MagicMock(returncode=255, stdout="", stderr="Permission denied (publickey).")
+    with patch("pathlib.Path.exists", return_value=True), \
+         patch("shutil.which", return_value="ssh"), \
+         patch("subprocess.run", return_value=fake_res):
+        assert gh._detect_ssh_auth() == ""
+
+
+def test_switching_repositories_never_changes_global_github_account(tmp_path: Path) -> None:
+    """Switching repositories with different remotes keeps global GitHub account intact."""
+    _ = QApplication.instance() or QApplication([])
+    repo_a, _ = _init_repo_with_remote(tmp_path, "repo_a")
+    repo_b, _ = _init_repo_with_remote(tmp_path, "repo_b")
+    git_client.set_or_add_remote(repo_a, "https://github.com/otheruser/repo_a.git", "origin", allow_overwrite=True)
+    git_client.set_or_add_remote(repo_b, "https://github.com/another/repo_b.git", "origin", allow_overwrite=True)
+
+    store = StateStore(tmp_path / "iso.db")
+    s = store.load_settings()
+    s.github_token = "ghp_valid_test_token"
+    s.github_username = "GlobalOwner"
+    store.save_settings(s)
+    store.save_repository(RepositoryRecord(path=repo_a, display_name="repo_a"))
+    store.save_repository(RepositoryRecord(path=repo_b, display_name="repo_b"))
+
+    gh = GitHubService(store)
+    vault: dict[str, str] = {}
+    with (
+        patch.object(gh, "_set_keyring_token", side_effect=lambda t: vault.__setitem__("tok", t) or True),
+        patch.object(gh, "_get_keyring_token", side_effect=lambda: vault.get("tok", "")),
+        patch.object(gh, "_delete_keyring_token", side_effect=lambda: vault.pop("tok", None)),
+        patch.object(gh, "verify_token", return_value=(True, "GlobalOwner", "")),
+    ):
+        win = MainWindow(state_store=store, github_service=gh)
+        assert gh.get_connection_status(repo_path=repo_a).username == "GlobalOwner"
+        assert gh.get_connection_status(repo_path=repo_b).username == "GlobalOwner"
+        win.repo_combo.setCurrentIndex(1)
+        assert "@GlobalOwner" in win.gh_account_label.text()
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Non-Git Folder Init, Version History, Tags & Safe Export
+# ---------------------------------------------------------------------------
+
+
+def test_non_git_folder_initialization_and_version_export(tmp_path: Path) -> None:
+    """Initializing non-Git folder creates .gitignore; Versions allow tagging and safe copy export."""
+    folder = tmp_path / "NotesProject"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("important notes\n")
+    (folder / "secret.env").write_text("API=123\n")
+
+    assert git_client.is_git_repository(folder) is False
+    gitignore = git_client.initialize_repository(folder, default_branch="main", create_gitignore=True)
+    assert gitignore is not None and gitignore.exists()
+    assert git_client.is_git_repository(folder) is True
+
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(folder), check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(folder), check=True)
+
+    sha = git_client.selective_stage_and_commit(folder, "First notes backup", ["notes.txt"])
+    git_client.create_tag(folder, "v1.0.0", commit_hash=sha, push_tag=False)
+
+    history = git_client.get_commit_history(folder)
+    assert len(history) == 1
+    assert history[0].short_hash == sha[:7]
+    assert "v1.0.0" in history[0].tags
+
+    # Modify working tree; export v1.0.0 copy non-destructively without touching working tree
+    (folder / "notes.txt").write_text("newer local draft\n")
+    export_dest = tmp_path / "Exports"
+    export_dest.mkdir()
+    exported_root = git_client.export_commit_to_folder(folder, sha, export_dest)
+
+    assert (exported_root / "notes.txt").read_text() == "important notes\n"
+    assert (folder / "notes.txt").read_text() == "newer local draft\n"
+
+
+# ---------------------------------------------------------------------------
+# 6. Safety, UI Bug Fixes (Overlap, QSS, Ampersands), Logs & Push Failure Retry
+# ---------------------------------------------------------------------------
+
+
+def test_large_file_50mb_warning_and_log_secret_redaction(tmp_path: Path) -> None:
+    """Preflight warns for files > 50 MB and secret filter strips tokens from logs."""
+    repo, _ = _init_repo_with_remote(tmp_path, "safety_repo")
+    big_file = repo / "big.bin"
+    with open(big_file, "wb") as f:
+        f.seek(51 * 1024 * 1024)
+        f.write(b"\0")
+
+    (repo / ".env").write_text("TOKEN=secret")
+    sens, large = git_client.scan_sensitive_and_large_files(repo)
+    assert ".env" in sens
+    assert any("big.bin" in w for w in large)
+
+    raw_log = "Auth failed for ghp_1234567890abcdef and https://user:secretpass@github.com/a/b"
+    cleaned = redact_secrets(raw_log)
+    assert "ghp_1234567890abcdef" not in cleaned
+    assert "secretpass" not in cleaned
+
+    rec = logging.LogRecord("test", logging.INFO, __file__, 1, "Bearer ghp_AbCdEfGhIjKlMnOpQr", (), None)
+    assert SecretRedactionFilter().filter(rec) is True
+    assert "ghp_AbCdEfGhIjKlMnOpQr" not in str(rec.msg)
+
+
+def test_ui_theme_qss_and_no_topbar_overlap(tmp_path: Path) -> None:
+    """Verify QSS bundles check/radio icons, transparent labels, and top bar never overlaps."""
+    qss = get_stylesheet()
+    assert "check.svg" in qss
+    assert "radio_dot.svg" in qss
+    assert "QLabel, QCheckBox, QRadioButton {\n    background-color: transparent;" in qss
+    assert "outline: none;" in qss
+
+    _ = QApplication.instance() or QApplication([])
+    long_repo = tmp_path / ("VeryLongProjectDirectoryName_" * 3)
+    long_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(long_repo), check=True, capture_output=True)
+
+    store = StateStore(tmp_path / "ui.db")
+    store.save_repository(RepositoryRecord(path=long_repo, display_name=long_repo.name))
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        win.resize(880, 600)
+        win.show()
+        QApplication.processEvents()
+
+        # Project / Repo dropdown must NEVER overlap + Add Folder button
+        assert win.repo_combo.geometry().right() < win.add_folder_btn.geometry().left()
+        assert "Commit & Push" in win.chk_confirm_push.text()
+        assert win.account_badge.avatar_btn.height() == 44
+        win.close()
+
+
+def test_push_failure_preserves_local_commit_and_enables_retry(tmp_path: Path) -> None:
+    """Direct push failure preserves local commit and reveals Retry Push / Reconnect GitHub."""
+    _ = QApplication.instance() or QApplication([])
+    repo, _ = _init_repo_with_remote(tmp_path, "retry_repo")
+    (repo / "work.py").write_text("x = 42\n")
+    sha = git_client.commit(repo, "Work saved locally", push_after=False)
+
+    store = StateStore(tmp_path / "retry.db")
+    store.save_repository(RepositoryRecord(path=repo, display_name=repo.name))
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()), \
+         patch("githelper.ui.main_window.QMessageBox.warning"):
+        win = MainWindow(state_store=store, github_service=gh)
+        win.show()
+        QApplication.processEvents()
+
+        win._handle_direct_commit_push_finished(repo, False, sha, "Network timeout")
+        assert win.retry_push_btn.isVisible() is True
+        assert win.reconnect_gh_inline_btn.isVisible() is True
+        assert sha[:7] in win.repo_status_banner.text()
+        assert git_client.get_unpushed_count(repo) == 1
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Persistent Disconnect, 1-Click PAT Connect, ToggleSwitch, Alignment & 5 Themes
+# ---------------------------------------------------------------------------
+
+
+def test_disconnect_persists_across_restart_and_never_auto_reconnects(tmp_path: Path) -> None:
+    """Clicking Disconnect persists flag, clears keyring, and never auto-detects GCM/SSH/gh."""
+    _ = QApplication.instance() or QApplication([])
+    db_path = tmp_path / "disconnect.db"
+    store = StateStore(db_path)
+    gh = GitHubService(store)
+
+    with patch.object(gh, "verify_token", return_value=(True, "abhishekkr9406", "")):
+        ok, user, _ = gh.connect_with_token("ghp_initial_secret_token")
+        assert ok is True and user == "abhishekkr9406"
+        assert gh.get_active_token() == "ghp_initial_secret_token"
+
+        win = MainWindow(state_store=store, github_service=gh)
+        assert win.account_badge.avatar_btn._connected is True
+        assert win.account_badge.avatar_btn._initial == "A"
+        assert "@abhishekkr9406" in win.gh_account_label.text()
+
+        from PySide6.QtWidgets import QMessageBox
+
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            patch.object(gh, "_detect_gh_cli_auth", return_value="abhishekkr9406") as mock_gh,
+            patch.object(gh, "_detect_ssh_auth", return_value="abhishekkr9406") as mock_ssh,
+            patch.object(gh, "_detect_git_credential_manager", return_value=True) as mock_gcm,
+        ):
+            win._on_disconnect_github_clicked()
+
+            # UI cleared immediately
+            assert "Disconnected" in win.gh_status_pill.text()
+            assert "Not connected" in win.gh_account_label.text()
+            assert win.gh_method_label.text() == ""
+            assert win.gh_method_label.isHidden() is True
+            assert win.gh_disconnect_btn.isHidden() is True
+            assert win.gh_test_btn.isHidden() is True
+            assert win.gh_connect_btn.isHidden() is False
+            assert win.gh_connect_btn.text() == "Connect GitHub"
+            assert win.account_badge.avatar_btn._connected is False
+            assert win.account_badge.avatar_btn._initial == ""
+            assert gh.get_active_token() == ""
+            mock_gh.assert_not_called()
+            mock_ssh.assert_not_called()
+            mock_gcm.assert_not_called()
+
+        # Simulate complete app restart with fresh StateStore and GitHubService
+        store_restarted = StateStore(db_path)
+        gh_restarted = GitHubService(store_restarted)
+        with (
+            patch.object(gh_restarted, "_detect_gh_cli_auth", return_value="abhishekkr9406") as r_gh,
+            patch.object(gh_restarted, "_detect_ssh_auth", return_value="abhishekkr9406") as r_ssh,
+            patch.object(gh_restarted, "_detect_git_credential_manager", return_value=True) as r_gcm,
+        ):
+            status_after = gh_restarted.get_connection_status(force_refresh=True)
+            assert status_after.is_connected is False
+            assert status_after.username == ""
+            assert status_after.auth_method == "Not Connected"
+            r_gh.assert_not_called()
+            r_ssh.assert_not_called()
+            r_gcm.assert_not_called()
+        win.close()
+
+
+def test_one_click_connect_github_dialog_and_url(tmp_path: Path) -> None:
+    """Connect GitHub opens pre-filled PAT URL, validates token, stores only in keyring."""
+    from PySide6.QtWidgets import QLineEdit
+
+    from githelper.git_integration.github_service import get_token_creation_url
+    from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
+
+    _ = QApplication.instance() or QApplication([])
+    expected_url = "https://github.com/settings/tokens/new?description=GitHelper&scopes=repo,read:user"
+    assert get_token_creation_url() == expected_url
+
+    store = StateStore(tmp_path / "connect.db")
+    gh = GitHubService(store)
+    gh.disconnect()
+    assert store.load_settings().github_disconnected is True
+
+    with patch("githelper.common.security.webbrowser.open") as mock_open:
+        dlg = ConnectGitHubDialog(gh, open_browser=True)
+        mock_open.assert_called_once_with(expected_url)
+
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Password
+        assert dlg.connect_btn.isEnabled() is False
+
+        dlg.eye_btn.click()
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Normal
+        dlg.eye_btn.click()
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Password
+
+        dlg.token_input.setText("ghp_mocked_token_value_12345")
+        assert dlg.connect_btn.isEnabled() is True
+
+        with patch.object(gh, "verify_token", return_value=(True, "newdev", "")):
+            dlg._on_connect_clicked()
+            for _ in range(100):
+                QApplication.processEvents()
+                if dlg.result() == ConnectGitHubDialog.DialogCode.Accepted:
+                    break
+                import time
+
+                time.sleep(0.01)
+
+        assert dlg.result() == ConnectGitHubDialog.DialogCode.Accepted
+        saved = store.load_settings()
+        assert saved.github_disconnected is False
+        assert saved.github_username == "newdev"
+        assert saved.github_token == ""
+        assert gh.get_active_token() == "ghp_mocked_token_value_12345"
+
+    # Secondary explicit system auth fallback
+    gh.disconnect()
+    with (
+        patch.object(gh, "_detect_gh_cli_auth", return_value=""),
+        patch.object(gh, "_detect_ssh_auth", return_value=""),
+        patch.object(gh, "_detect_git_credential_manager", return_value=True),
+        patch.object(gh, "_resolve_gcm_username", return_value="sysdev"),
+    ):
+        ok, user, method = gh.connect_with_system_auth()
+        assert ok is True
+        assert user == "sysdev"
+        assert method == "Git Credential Manager"
+        assert store.load_settings().github_disconnected is False
+
+
+def test_all_five_themes_switch_and_persist(tmp_path: Path) -> None:
+    """All 5 themes (including both High Contrast themes) switch live and persist across restarts."""
+    from PySide6.QtGui import QPalette
+
+    from githelper.domain.models import ThemeMode
+    from githelper.ui.theme_manager import (
+        SELECTABLE_THEMES,
+        THEME_PALETTES,
+        apply_theme,
+        build_stylesheet,
+        get_current_tokens,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    assert len(SELECTABLE_THEMES) == 5
+    assert ThemeMode.DARK in SELECTABLE_THEMES
+    assert ThemeMode.LIGHT in SELECTABLE_THEMES
+    assert ThemeMode.MIDNIGHT in SELECTABLE_THEMES
+    assert ThemeMode.HIGH_CONTRAST_DARK in SELECTABLE_THEMES
+    assert ThemeMode.HIGH_CONTRAST_LIGHT in SELECTABLE_THEMES
+
+    hcd = THEME_PALETTES[ThemeMode.HIGH_CONTRAST_DARK]
+    assert hcd.bg_window == "#000000"
+    assert hcd.text_primary == "#ffffff"
+    assert hcd.border_width == 2
+    assert hcd.is_high_contrast is True
+    assert "check_black.svg" in build_stylesheet(hcd)
+
+    hcl = THEME_PALETTES[ThemeMode.HIGH_CONTRAST_LIGHT]
+    assert hcl.bg_window == "#ffffff"
+    assert hcl.text_primary == "#000000"
+    assert hcl.border_width == 2
+    assert hcl.is_high_contrast is True
+
+    db_path = tmp_path / "themes.db"
+    store = StateStore(db_path)
+    gh = GitHubService(store)
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+
+        for mode in SELECTABLE_THEMES:
+            _card, radio = win._theme_cards[mode]
+            radio.setChecked(True)
+            QApplication.processEvents()
+            assert get_current_tokens().mode == mode
+            assert app.palette().color(QPalette.ColorRole.Window).name().lower() == THEME_PALETTES[mode].bg_window
+            assert store.load_settings().theme_mode == mode
+
+        # Leave on High Contrast Dark and verify persistence across restart
+        win._theme_cards[ThemeMode.HIGH_CONTRAST_DARK][1].setChecked(True)
+        win.close()
+
+    reloaded = StateStore(db_path).load_settings()
+    assert reloaded.theme_mode == ThemeMode.HIGH_CONTRAST_DARK
+    apply_theme(app, ThemeMode.DARK)
+
+
+def test_toggle_switches_alignment_and_standalone_account_badge(tmp_path: Path) -> None:
+    """ToggleSwitch emits & responds to Space/Enter; sensitivity presets align; badge sits standalone."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    from githelper.ui.widgets.toggle_switch import ToggleSwitch
+
+    _ = QApplication.instance() or QApplication([])
+    sw = ToggleSwitch("Enable backup")
+    emitted: list[bool] = []
+    sw.toggled.connect(emitted.append)
+    assert sw.isChecked() is False
+
+    sw.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
+    assert sw.isChecked() is True
+    assert emitted[-1] is True
+
+    sw.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+    assert sw.isChecked() is False
+    assert emitted[-1] is False
+
+    repo, _ = _init_repo_with_remote(tmp_path, "align_repo")
+    (repo / "sample.py").write_text("print('hi')\n")
+    store = StateStore(tmp_path / "toggle.db")
+    store.save_repository(RepositoryRecord(path=repo, display_name=repo.name))
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        win.show()
+        QApplication.processEvents()
+
+        for attr in (
+            "chk_start_at_login",
+            "chk_start_minimized",
+            "chk_show_notifications",
+            "chk_confirm_push",
+            "chk_warn_risky",
+            "chk_show_tray_dot",
+            "chk_smart_reminders",
+            "chk_shutdown_reminders",
+            "chk_battery_reminders",
+            "chk_recovery_notifications",
+            "chk_quiet_hours",
+            "chk_crash_recovery",
+            "chk_recovery_snapshots",
+        ):
+            assert isinstance(getattr(win, attr), ToggleSwitch)
+
+        # Account badge lives outside page header bar inside standalone accountContainer
+        assert win.account_badge.parent() is win.account_container
+        assert win.account_container.objectName() == "accountContainer"
+
+        # Sensitivity presets match slider 0 / 50 / 100
+        win._preset_buttons["relaxed"].click()
+        assert win.sens_slider.value() == 0
+        assert "Relaxed" in win.sens_value_label.text()
+
+        win._preset_buttons["balanced"].click()
+        assert win.sens_slider.value() == 50
+        assert "Balanced" in win.sens_value_label.text()
+
+        win._preset_buttons["frequent"].click()
+        assert win.sens_slider.value() == 100
+        assert "Frequent" in win.sens_value_label.text()
+
+        # Files to Save preserves multi-select checkable list items (not ToggleSwitch)
+        assert win.files_list.count() >= 1
+        assert bool(win.files_list.item(0).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        win.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Core Mission: Token Injection, Identity Fallback, Push, Pull, Forks & Publish
+# ---------------------------------------------------------------------------
+
+
+def test_pat_token_injected_via_env_and_redacted_in_errors(tmp_path: Path) -> None:
+    """Git push/fetch inject keyring PAT via GIT_CONFIG_* env vars and redact errors."""
+    import base64
+
+    from githelper.git_integration.errors import GitAuthError
+
+    repo, _ = _init_repo_with_remote(tmp_path, "pat_repo")
+    store = StateStore(tmp_path / "pat.db")
+    gh = GitHubService(store)
+
+    with patch.object(gh, "verify_token", return_value=(True, "patdev", "")):
+        ok, _, _ = gh.connect_with_token("ghp_super_secret_pat_token_999")
+        assert ok is True
+
+    captured_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        env = dict(kwargs.get("env", {}) or {})  # type: ignore[arg-type]
+        captured_calls.append((list(cmd), env))
+        if "rev-parse" in cmd and "--show-toplevel" in cmd:
+            return MagicMock(returncode=0, stdout=str(repo), stderr="")
+        if cmd[1:] == ["remote"]:
+            return MagicMock(returncode=0, stdout="origin\n", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("githelper.git_integration.git_client.subprocess.run", side_effect=fake_run):
+        git_client.fetch(repo)
+        git_client.push(repo)
+
+    assert len(captured_calls) >= 2
+    expected_b64 = base64.b64encode(b"x-access-token:ghp_super_secret_pat_token_999").decode("ascii")
+    for cmd, env in captured_calls:
+        if any(op in cmd for op in ("fetch", "push")):
+            assert env.get("GIT_TERMINAL_PROMPT") == "0"
+            assert env.get("GCM_INTERACTIVE") == "never"
+            assert env.get("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+            assert env.get("GIT_CONFIG_VALUE_0") == f"AUTHORIZATION: basic {expected_b64}"
+            assert "ghp_super_secret_pat_token_999" not in " ".join(cmd)
+            assert expected_b64 not in " ".join(cmd)
+
+    # SSH remote fails with publickey error -> automatically retries with HTTPS insteadOf + PAT
+    ssh_calls: list[dict[str, str]] = []
+
+    def fake_ssh_then_https(cmd: list[str], **kwargs: object) -> MagicMock:
+        env = dict(kwargs.get("env", {}) or {})  # type: ignore[arg-type]
+        if "rev-parse" in cmd and "--show-toplevel" in cmd:
+            return MagicMock(returncode=0, stdout=str(repo), stderr="")
+        if "push" in cmd:
+            ssh_calls.append(env)
+            if len(ssh_calls) == 1:
+                return MagicMock(returncode=128, stdout="", stderr="Permission denied (publickey).")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("githelper.git_integration.git_client.subprocess.run", side_effect=fake_ssh_then_https):
+        git_client.push(repo, branch="main")
+
+    assert len(ssh_calls) == 2
+    assert ssh_calls[1].get("GIT_CONFIG_KEY_1") == "url.https://github.com/.insteadOf"
+    assert ssh_calls[1].get("GIT_CONFIG_VALUE_1") == "git@github.com:"
+
+    # Error handling strips both raw PAT and base64 Basic Auth header
+    bad_res = MagicMock(
+        returncode=128,
+        stdout="",
+        stderr=f"fatal: AUTHORIZATION: basic {expected_b64} and ghp_super_secret_pat_token_999 Authentication failed",
+    )
+    with pytest.raises(GitAuthError) as exc_info:
+        git_client._handle_git_error(bad_res, "git push")
+    assert expected_b64 not in str(exc_info.value)
+    assert "ghp_super_secret_pat_token_999" not in str(exc_info.value)
+
+
+def test_missing_git_identity_falls_back_cleanly_on_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Commits never fail with 'Author identity unknown' when user.name/user.email are unset."""
+    empty_global = tmp_path / "empty_gitconfig"
+    empty_global.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_AUTHOR_NAME", raising=False)
+    monkeypatch.delenv("GIT_AUTHOR_EMAIL", raising=False)
+    monkeypatch.delenv("GIT_COMMITTER_NAME", raising=False)
+    monkeypatch.delenv("GIT_COMMITTER_EMAIL", raising=False)
+
+    repo = tmp_path / "no_id_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "hello.txt").write_text("hi\n", encoding="utf-8")
+
+    name, email = git_client.get_git_user_identity(repo)
+    assert name == "" and email == ""
+
+    sha = git_client.selective_stage_and_commit(
+        repo,
+        "Commit without prior git config",
+        ["hello.txt"],
+        author_name="octodev",
+    )
+    assert len(sha) == 40
+    log_out = subprocess.run(
+        ["git", "log", "-1", "--format=%an <%ae>"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert log_out == "octodev <octodev@users.noreply.github.com>"
+
+
+def test_selective_staging_spaces_deleted_and_unselected(tmp_path: Path) -> None:
+    """Selective staging handles spaces, deletions, untracked files, and keeps unchecked files out."""
+    repo, _ = _init_repo_with_remote(tmp_path, "sel_repo")
+    to_delete = repo / "remove me.txt"
+    to_delete.write_text("bye\n", encoding="utf-8")
+    subprocess.run(["git", "add", "remove me.txt"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "Add file to delete"], cwd=str(repo), check=True, capture_output=True)
+
+    to_delete.unlink()
+    spaced = repo / "notes with spaces.txt"
+    spaced.write_text("important\n", encoding="utf-8")
+    ignored = repo / "leave_uncommitted.txt"
+    ignored.write_text("draft\n", encoding="utf-8")
+
+    changed = dict(git_client.get_changed_files(repo))
+    # Reverse key/val isn't unique; check path set
+    paths = {fp for _, fp in git_client.get_changed_files(repo)}
+    assert "remove me.txt" in paths
+    assert "notes with spaces.txt" in paths
+    assert "leave_uncommitted.txt" in paths
+    assert changed is not None
+
+    git_client.selective_stage_and_commit(repo, "Stage selected only", ["notes with spaces.txt", "remove me.txt"])
+    remaining = {fp for _, fp in git_client.get_changed_files(repo)}
+    assert remaining == {"leave_uncommitted.txt"}
+
+
+def test_push_unpushed_commits_button_and_new_branch_upstream(tmp_path: Path) -> None:
+    """Unpushed commits enable 'Push (N commits)' and new branches push with -u upstream."""
+    _ = QApplication.instance() or QApplication([])
+    repo, bare = _init_repo_with_remote(tmp_path, "ahead_repo")
+
+    # Create a new branch with 2 local commits and no upstream yet
+    subprocess.run(["git", "checkout", "-b", "feature/save-work"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "f1.txt").write_text("1\n", encoding="utf-8")
+    git_client.commit(repo, "Commit one", ["f1.txt"])
+    (repo / "f2.txt").write_text("2\n", encoding="utf-8")
+    git_client.commit(repo, "Commit two", ["f2.txt"])
+
+    store = StateStore(tmp_path / "ahead.db")
+    store.save_repository(RepositoryRecord(path=repo, display_name=repo.name))
+    gh = GitHubService(store)
+
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        assert win.commit_push_btn.isEnabled() is True
+        assert win.commit_push_btn.text() == "⬆ Push (3 commits)"
+        assert win.commit_msg_input.isEnabled() is False
+
+        # Real push sets upstream tracking automatically (`git push -u origin feature/save-work`)
+        git_client.push(repo)
+        assert git_client.get_unpushed_count(repo) == 0
+        upstream_ref = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "@{u}"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert upstream_ref == "origin/feature/save-work"
+
+        # Remote bare repo received the branch
+        heads = subprocess.run(
+            ["git", "ls-remote", "--heads", str(bare), "feature/save-work"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert "refs/heads/feature/save-work" in heads
+        win.close()
+
+
+def test_non_fast_forward_update_pull_and_conflict_abort(tmp_path: Path) -> None:
+    """Non-fast-forward rejection recovers via safe pull --rebase --autostash; conflicts abort cleanly."""
+    from githelper.git_integration.errors import GitConflictError, GitNonFastForwardError
+
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    subprocess.run(["git", "init", "--bare", "-b", "main"], cwd=str(bare), check=True, capture_output=True)
+
+    clone_a = tmp_path / "clone_a"
+    subprocess.run(["git", "clone", str(bare), str(clone_a)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "DevA"], cwd=str(clone_a), check=True)
+    subprocess.run(["git", "config", "user.email", "deva@example.com"], cwd=str(clone_a), check=True)
+    (clone_a / "shared.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    git_client.commit(clone_a, "Init")
+    git_client.push(clone_a, branch="main")
+
+    clone_b = tmp_path / "clone_b"
+    subprocess.run(["git", "clone", str(bare), str(clone_b)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "DevB"], cwd=str(clone_b), check=True)
+    subprocess.run(["git", "config", "user.email", "devb@example.com"], cwd=str(clone_b), check=True)
+
+    # DevA pushes ahead
+    (clone_a / "from_a.txt").write_text("a\n", encoding="utf-8")
+    git_client.commit(clone_a, "A commit")
+    git_client.push(clone_a)
+
+    # DevB commits different file -> push rejected -> pull_update -> push succeeds
+    (clone_b / "from_b.txt").write_text("b\n", encoding="utf-8")
+    git_client.commit(clone_b, "B commit")
+    with pytest.raises(GitNonFastForwardError):
+        git_client.push(clone_b)
+
+    ok, _msg = git_client.pull_update(clone_b)
+    assert ok is True
+    git_client.push(clone_b)
+    assert git_client.get_unpushed_count(clone_b) == 0
+
+    # Conflicting change: clone_a updates, edits shared.txt, pushes; clone_b edits same line -> conflict abort
+    git_client.pull_update(clone_a)
+    (clone_a / "shared.txt").write_text("A edit\nline2\nline3\n", encoding="utf-8")
+    git_client.commit(clone_a, "A conflict edit")
+    git_client.push(clone_a)
+
+    (clone_b / "shared.txt").write_text("B conflict edit\nline2\nline3\n", encoding="utf-8")
+    git_client.commit(clone_b, "B conflict edit")
+    with pytest.raises(GitConflictError) as exc_info:
+        git_client.pull_update(clone_b)
+    assert "shared.txt" in str(exc_info.value)
+    assert git_client.check_in_progress_operations(clone_b) == (False, "")
+
+
+def test_fork_detection_badge_and_auto_fork_on_no_permission(tmp_path: Path) -> None:
+    """Forked repos show 'Forked from ...' badge and ForkAndPushWorker forks, sets origin/upstream, and pushes."""
+    from githelper.domain.models import GitHubRepoMetadata
+    from githelper.ui.dialogs.commit_push_dialog import ForkAndPushWorker
+
+    _ = QApplication.instance() or QApplication([])
+    upstream_bare = tmp_path / "upstream_repo.git"
+    upstream_bare.mkdir()
+    subprocess.run(["git", "init", "--bare", "-b", "main"], cwd=str(upstream_bare), check=True, capture_output=True)
+
+    fork_bare = tmp_path / "my_fork.git"
+    fork_bare.mkdir()
+    subprocess.run(["git", "init", "--bare", "-b", "main"], cwd=str(fork_bare), check=True, capture_output=True)
+
+    local_repo = tmp_path / "cloned_external"
+    local_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(local_repo), check=True, capture_output=True)
+    git_client.set_or_add_remote(local_repo, str(upstream_bare), "origin", allow_overwrite=True)
+    (local_repo / "work.txt").write_text("change\n", encoding="utf-8")
+
+    store = StateStore(tmp_path / "fork.db")
+    gh = GitHubService(store)
+    fork_meta = GitHubRepoMetadata(
+        full_name="myuser/cool-repo",
+        owner="myuser",
+        name="cool-repo",
+        is_fork=True,
+        parent_full_name="original-owner/cool-repo",
+        can_push=True,
+        clone_url=str(fork_bare),
+    )
+
+    with patch.object(gh, "fork_repository", return_value=(True, fork_meta, "")):
+        worker = ForkAndPushWorker(
+            repo_path=local_repo,
+            github_service=gh,
+            owner="original-owner",
+            repo_name="cool-repo",
+            commit_message="Save my improvements",
+            selected_files=["work.txt"],
+            author_name="myuser",
+            author_email="myuser@users.noreply.github.com",
+        )
+        results: list[tuple[bool, str, str, str]] = []
+        worker.finished.connect(lambda ok, url, sha, msg: results.append((ok, url, sha, msg)))
+        worker.run()
+
+    assert len(results) == 1
+    assert results[0][0] is True
+    assert git_client.get_remote_url(local_repo, "upstream") == str(upstream_bare)
+    assert git_client.get_remote_url(local_repo, "origin") == str(fork_bare)
+    assert git_client.get_unpushed_count(local_repo) == 0
+
+    # UI shows prominent Forked badge when upstream remote / fork metadata exists
+    store.save_repository(RepositoryRecord(path=local_repo, display_name=local_repo.name))
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        assert win.fork_badge_label.isHidden() is False
+        assert "Forked" in win.fork_badge_label.text()
+        assert win.sync_fork_btn.isHidden() is False
+        win.close()
+
+
+def test_publish_repo_worker_initializes_creates_and_pushes(tmp_path: Path) -> None:
+    """PublishRepoWorker turns a plain folder into a Git repo, attaches remote, commits, and pushes."""
+    from githelper.domain.models import GitHubRepositorySummary
+    from githelper.ui.dialogs.commit_push_dialog import PublishRepoWorker
+
+    _ = QApplication.instance() or QApplication([])
+    remote_bare = tmp_path / "published.git"
+    remote_bare.mkdir()
+    subprocess.run(["git", "init", "--bare", "-b", "main"], cwd=str(remote_bare), check=True, capture_output=True)
+
+    folder = tmp_path / "BrandNewApp"
+    folder.mkdir()
+    (folder / "main.py").write_text("print('ready')\n", encoding="utf-8")
+
+    store = StateStore(tmp_path / "pub.db")
+    gh = GitHubService(store)
+    summary = GitHubRepositorySummary(
+        name="BrandNewApp",
+        full_name="myuser/BrandNewApp",
+        owner="myuser",
+        html_url="https://github.com/myuser/BrandNewApp",
+        clone_url=str(remote_bare),
+        ssh_url="git@github.com:myuser/BrandNewApp.git",
+        is_private=True,
+    )
+
+    with patch.object(gh, "create_repository", return_value=(True, summary, "")):
+        worker = PublishRepoWorker(
+            repo_path=folder,
+            github_service=gh,
+            repo_name="BrandNewApp",
+            private=True,
+            description="",
+            commit_message="Initial publish",
+            selected_files=["main.py"],
+            author_name="myuser",
+            author_email="myuser@users.noreply.github.com",
+        )
+        results: list[tuple[bool, str, str, str]] = []
+        worker.finished.connect(lambda ok, url, sha, msg: results.append((ok, url, sha, msg)))
+        worker.run()
+
+    assert len(results) == 1
+    assert results[0][0] is True
+    assert git_client.is_git_repository(folder) is True
+    assert git_client.get_remote_url(folder, "origin") == str(remote_bare)
+    assert git_client.get_unpushed_count(folder) == 0
+
+
+# ---------------------------------------------------------------------------
+# 9. Security Hardening Regression & Static Codebase Audit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_security_url_allowlist_and_git_ref_injection_guards(tmp_path: Path) -> None:
+    """Block untrusted external URLs, Git flag injection, Zip Slip, and private key leaks."""
+    import zipfile
+
+    from githelper.common.security import (
+        create_verified_ssl_context,
+        is_safe_external_url,
+        resolve_safe_subpath,
+        safe_extract_zip,
+        safe_open_external_url,
+        validate_git_commit_ish,
+        validate_git_ref_name,
+        validate_remote_name,
+        validate_safe_id,
+    )
+    from githelper.git_integration.errors import GitError
+
+    # External URL allowlist
+    assert is_safe_external_url("https://github.com/abhishekkr9406/Git-Helper/releases/latest") is True
+    assert is_safe_external_url("https://git-scm.com/download/win") is True
+    assert is_safe_external_url("https://www.ccleaner.com/recuva/download") is True
+    assert is_safe_external_url("http://github.com/foo/bar") is False
+    assert is_safe_external_url("file:///C:/Windows/System32/calc.exe") is False
+    assert is_safe_external_url("https://evil.example.com/phish") is False
+    assert is_safe_external_url("https://user:pass@github.com/foo") is False
+
+    with patch("githelper.common.security.webbrowser.open") as mock_open:
+        assert safe_open_external_url("https://evil.example.com") is False
+        mock_open.assert_not_called()
+        assert safe_open_external_url("https://github.com/settings/tokens/new") is True
+        mock_open.assert_called_once()
+
+    # TLS verified context
+    ctx = create_verified_ssl_context()
+    assert ctx.check_hostname is True
+
+    # Git flag injection & ref validation
+    for bad_ref in ("-u", "--upload-pack=calc", "main\x00evil", "feat..bar", "a b"):
+        with pytest.raises(ValueError):
+            validate_git_ref_name(bad_ref)
+    with pytest.raises(ValueError):
+        validate_git_commit_ish("--exec=bad")
+    with pytest.raises(ValueError):
+        validate_remote_name("-origin")
+    with pytest.raises(ValueError):
+        validate_safe_id("../escape")
+
+    repo, _ = _init_repo_with_remote(tmp_path, "sec_repo")
+    with pytest.raises(GitError):
+        git_client.create_tag(repo, "-malicious-flag")
+
+    # Bounded paths & Zip Slip block
+    with pytest.raises(ValueError):
+        resolve_safe_subpath(tmp_path, "../outside.txt")
+    bad_zip = tmp_path / "slip.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../../evil.txt", "pwn")
+    with pytest.raises(ValueError):
+        safe_extract_zip(bad_zip, tmp_path / "extract_target")
+
+    # Private key redaction
+    raw_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza...\n-----END OPENSSH PRIVATE KEY-----"
+    cleaned = redact_secrets(raw_pem)
+    assert "AAAAB3Nza" not in cleaned
+    assert "[REDACTED_PRIVATE_KEY]" in cleaned
+
+
+def test_single_instance_user_access_and_payload_restriction() -> None:
+    """SingleInstanceManager sets UserAccessOption and ignores non-ACTIVATE IPC payloads."""
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtNetwork import QLocalServer
+
+    from githelper.app.single_instance import SingleInstanceManager
+
+    _ = QApplication.instance() or QApplication([])
+    mgr = SingleInstanceManager(server_name="GitHelper_Test_Sec_IPC_v1")
+    try:
+        assert mgr.is_primary_instance(activate_if_running=False) is True
+        assert mgr._server is not None
+        assert bool(mgr._server.socketOptions() & QLocalServer.SocketOption.UserAccessOption)
+
+        activated: list[bool] = []
+        mgr.activation_requested.connect(lambda: activated.append(True))
+
+        bad_sock = MagicMock()
+        bad_sock.read.return_value = QByteArray(b"EXEC calc.exe")
+        bad_sock.bytesAvailable.return_value = 0
+        mgr._handle_client_data(bad_sock)
+        assert activated == []
+
+        ok_sock = MagicMock()
+        ok_sock.read.return_value = QByteArray(b"ACTIVATE\n")
+        ok_sock.bytesAvailable.return_value = 0
+        mgr._handle_client_data(ok_sock)
+        assert activated == [True]
+    finally:
+        mgr.close()
+
+
+def test_source_tree_has_zero_dangerous_constructs_or_personal_paths() -> None:
+    """Static security check over src/ confirms zero unsafe primitives, sockets, or personal paths."""
+    import ast
+    import re
+
+    src_root = Path(__file__).resolve().parent.parent / "src" / "githelper"
+    banned = [
+        (re.compile(r"shell\s*=\s*True"), "shell=True"),
+        (re.compile(r"\bpickle\."), "pickle."),
+        (re.compile(r"yaml\.load\("), "yaml.load("),
+        (re.compile(r"QTcpServer|QUdpSocket|HTTPServer|0\.0\.0\.0|\.bind\("), "network listener"),
+        (re.compile(r"D:\\\\?Project|C:\\\\?Users\\\\?Abhishek|abhishekkr9406", re.IGNORECASE), "personal path/username"),
+    ]
+    for py_file in src_root.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        for pat, desc in banned:
+            assert pat.search(text) is None, f"Disallowed {desc} found in {py_file}"
+
+        tree = ast.parse(text, filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in ("eval", "exec"), (
+                    f"Disallowed call {node.func.id}() found in {py_file}"
+                )
+
+

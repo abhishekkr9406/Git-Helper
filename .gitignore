@@ -45,3 +45,6 @@ Thumbs.db
 # Logs
 logs/
 *.log
+
+# Local test upload sandbox
+sample_upload_files/

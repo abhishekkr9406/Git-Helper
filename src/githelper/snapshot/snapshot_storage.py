@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from githelper.common.constants import APP_AUTHOR, APP_NAME
+from githelper.common.security import resolve_safe_subpath, safe_extract_zip, validate_safe_id
 from githelper.diagnostics.logger import get_logger
 
 logger = get_logger(__name__)
@@ -54,21 +55,29 @@ class SnapshotStorage:
         Returns:
             The path to the created ZIP file.
         """
-        zip_path = self.storage_dir / f"{snapshot_id}.zip"
+        clean_id = validate_safe_id(snapshot_id, "snapshot_id")
+        zip_path = self.storage_dir / f"{clean_id}.zip"
 
         logger.debug(f"Creating snapshot {zip_path} for {repo_path}")
 
         try:
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for root, dirs, files in os.walk(repo_path):
-                    # Filter out excluded directories in-place to prevent os.walk from entering them
-                    dirs[:] = [d for d in dirs if d not in _EXCLUSIONS]
+            repo_resolved = repo_path.resolve()
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for root, dirs, files in os.walk(repo_resolved):
+                    # Prune excluded directories and directory symlinks
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if d not in _EXCLUSIONS and not (Path(root) / d).is_symlink()
+                    ]
 
                     for f in files:
                         file_path = Path(root) / f
-                        # Zip path should be relative to the repo root
-                        arcname = file_path.relative_to(repo_path)
-                        zf.write(file_path, arcname)
+                        if file_path.is_symlink():
+                            continue
+                        rel_str = str(file_path.relative_to(repo_resolved)).replace("\\", "/")
+                        safe_file = resolve_safe_subpath(repo_resolved, rel_str)
+                        zf.write(safe_file, rel_str)
 
             return zip_path
         except Exception as e:
@@ -88,8 +97,7 @@ class SnapshotStorage:
             raise FileNotFoundError(f"Snapshot not found: {zip_path}")
 
         try:
-            with zipfile.ZipFile(zip_path, 'r') as zf:
-                zf.extractall(target_repo)
+            safe_extract_zip(zip_path, target_repo)
         except Exception as e:
             raise OSError(f"Failed to restore snapshot {zip_path}: {e}") from e
 

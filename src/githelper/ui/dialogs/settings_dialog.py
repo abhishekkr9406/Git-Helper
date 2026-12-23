@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QTime, Signal
+from PySide6.QtCore import Qt, QTime, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QSlider,
     QSpinBox,
     QTabWidget,
     QTimeEdit,
@@ -30,10 +31,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from githelper.domain import risk_engine
 from githelper.domain.models import (
     AppSettings,
     PopupPosition,
-    ReminderSensitivity,
     RepositoryRecord,
     ThemeMode,
 )
@@ -275,14 +276,14 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self._general_tab)
         layout.setSpacing(12)
 
-        gen_group = QGroupBox("Application Startup & Behavior", self._general_tab)
+        gen_group = QGroupBox("Application Startup && Behavior", self._general_tab)
         g_layout = QVBoxLayout(gen_group)
         g_layout.setSpacing(8)
 
         self._start_at_login_chk = QCheckBox("Start GitHelper with Windows")
         self._start_minimized_chk = QCheckBox("Start minimized to system tray")
         self._show_notifications_chk = QCheckBox("Show desktop notifications")
-        self._confirm_commit_push_chk = QCheckBox("Confirm before Commit & Push operations")
+        self._confirm_commit_push_chk = QCheckBox("Confirm before Commit && Push operations")
         self._warn_risky_chk = QCheckBox("Warn before potentially risky Git operations")
         self._show_tray_dot_chk = QCheckBox("Show color-coded status dot on system tray icon")
 
@@ -333,23 +334,23 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(triggers_group)
 
-        # Sensitivity Presets Group
-        group = QGroupBox("Reminder Sensitivity Preset", self._reminders_tab)
+        # Sensitivity Slider
+        group = QGroupBox("Reminder Sensitivity", self._reminders_tab)
         g_layout = QVBoxLayout(group)
-        g_layout.setSpacing(6)
+        g_layout.setSpacing(8)
 
-        self._sens_group = QButtonGroup(self)
-        self._sens_relaxed = QRadioButton("Relaxed (High threshold, infrequent interruptions)")
-        self._sens_balanced = QRadioButton("Balanced (Recommended: optimal balance between safety and focus)")
-        self._sens_frequent = QRadioButton("Frequent (Low threshold, early nudges for strict commit hygiene)")
+        slider_row = QHBoxLayout()
+        self._sens_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self._sens_slider.setRange(0, 100)
+        self._sens_slider.setTickInterval(25)
+        self._sens_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self._sens_slider.valueChanged.connect(self._update_sensitivity_label)
+        slider_row.addWidget(self._sens_slider, 1)
 
-        self._sens_group.addButton(self._sens_relaxed, 0)
-        self._sens_group.addButton(self._sens_balanced, 1)
-        self._sens_group.addButton(self._sens_frequent, 2)
-
-        g_layout.addWidget(self._sens_relaxed)
-        g_layout.addWidget(self._sens_balanced)
-        g_layout.addWidget(self._sens_frequent)
+        self._sens_readout = QLabel("Balanced (~75 lines or 45 min)", self)
+        self._sens_readout.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        slider_row.addWidget(self._sens_readout)
+        g_layout.addLayout(slider_row)
         layout.addWidget(group)
 
         # Quiet Hours Group
@@ -383,7 +384,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self._recovery_tab)
         layout.setSpacing(12)
 
-        rec_group = QGroupBox("Crash Recovery & Temporary Snapshots", self._recovery_tab)
+        rec_group = QGroupBox("Crash Recovery && Temporary Snapshots", self._recovery_tab)
         r_layout = QVBoxLayout(rec_group)
         r_layout.setSpacing(8)
 
@@ -459,19 +460,15 @@ class SettingsDialog(QDialog):
         self._enable_battery_reminders_chk.setChecked(self._settings.enable_battery_reminders)
         self._enable_recovery_notifications_chk.setChecked(self._settings.enable_recovery_notifications)
 
-        if self._settings.reminder_sensitivity == ReminderSensitivity.RELAXED:
-            self._sens_relaxed.setChecked(True)
-        elif self._settings.reminder_sensitivity == ReminderSensitivity.FREQUENT:
-            self._sens_frequent.setChecked(True)
-        else:
-            self._sens_balanced.setChecked(True)
+        self._sens_slider.setValue(self._settings.reminder_sensitivity_level)
+        self._update_sensitivity_label(self._sens_slider.value())
 
         self._quiet_hours_chk.setChecked(self._settings.quiet_hours_enabled)
         try:
             sh, sm = map(int, self._settings.quiet_hours_start.split(":"))
             self._quiet_start_edit.setTime(QTime(sh, sm))
         except Exception:
-            self._quiet_start_edit.setTime(QTime(20, 0))
+            self._quiet_start_edit.setTime(QTime(22, 0))
 
         try:
             eh, em = map(int, self._settings.quiet_hours_end.split(":"))
@@ -510,12 +507,9 @@ class SettingsDialog(QDialog):
         self._settings.enable_battery_reminders = self._enable_battery_reminders_chk.isChecked()
         self._settings.enable_recovery_notifications = self._enable_recovery_notifications_chk.isChecked()
 
-        if self._sens_relaxed.isChecked():
-            self._settings.reminder_sensitivity = ReminderSensitivity.RELAXED
-        elif self._sens_frequent.isChecked():
-            self._settings.reminder_sensitivity = ReminderSensitivity.FREQUENT
-        else:
-            self._settings.reminder_sensitivity = ReminderSensitivity.BALANCED
+        lv = self._sens_slider.value()
+        self._settings.reminder_sensitivity_level = lv
+        self._settings.reminder_sensitivity = risk_engine.sensitivity_from_slider(lv)
 
         self._settings.quiet_hours_enabled = self._quiet_hours_chk.isChecked()
         self._settings.quiet_hours_start = self._quiet_start_edit.time().toString("HH:mm")
@@ -538,6 +532,11 @@ class SettingsDialog(QDialog):
         self._state_store.save_settings(self._settings)
         self.settings_updated.emit(self._settings)
         self.accept()
+
+    def _update_sensitivity_label(self, value: int) -> None:
+        """Update live numeric readout beside sensitivity slider."""
+        label, lines, mins = risk_engine.describe_sensitivity_level(value)
+        self._sens_readout.setText(f"{label} (~{lines} lines or {mins} min)")
 
     def set_repositories(self, repos: list[RepositoryRecord]) -> None:
         """Update repository list."""
