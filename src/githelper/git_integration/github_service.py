@@ -43,13 +43,42 @@ GITHUB_TOKEN_CREATION_URL = (
 )
 
 GITHUB_API_USER_URL = "https://api.github.com/user"
+GITHUB_API_RATE_LIMIT_URL = "https://api.github.com/rate_limit"
 GITHUB_API_REPOS_URL = "https://api.github.com/user/repos"
+GITHUB_API_VERSION = "2022-11-28"
 
 KEYRING_SERVICE = "GitHelper"
 KEYRING_TOKEN_USERNAME = "github_token"
 
 _STATUS_CACHE_TTL_SECONDS = 45.0
 _META_CACHE_TTL_SECONDS = 120.0
+
+
+def detect_token_type(token: str) -> str:
+    """Detect user-friendly GitHub token type label from token prefix."""
+    clean = (token or "").strip()
+    if clean.startswith("github_pat_"):
+        return "Fine-Grained Token"
+    if clean.startswith("ghp_"):
+        return "Classic Token"
+    if clean.startswith("gho_"):
+        return "GitHub Sign-In"
+    return "Personal Access Token"
+
+
+def get_token_auth_method_label(token: str) -> str:
+    """Return persistent auth method label describing token kind + Keyring storage."""
+    return f"{detect_token_type(token)} (Keyring)"
+
+
+def _github_api_headers(token: str) -> dict[str, str]:
+    """Build standard GitHub REST API headers compatible with Classic, Fine-Grained, and OAuth tokens."""
+    return {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "GitHelper-Desktop-App",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    }
 
 
 def get_token_creation_url() -> str:
@@ -206,19 +235,20 @@ class GitHubService:
         """Resolve real global GitHub account status without synthetic placeholders."""
         # 1. Stored personal access token in keyring
         if stored_token:
+            token_auth_label = get_token_auth_method_label(stored_token)
             valid, username, msg = self.verify_token(stored_token)
             if valid and username:
                 return GitHubConnectionStatus(
                     is_connected=True,
                     username=username,
-                    auth_method="Personal Access Token (Keyring)",
+                    auth_method=token_auth_label,
                     message=f"Authenticated with GitHub API as @{username}",
                 )
             if "Invalid GitHub token" in msg or "401" in msg:
                 return GitHubConnectionStatus(
                     is_connected=False,
                     username=stored_username,
-                    auth_method="Personal Access Token (Keyring)",
+                    auth_method=token_auth_label,
                     message=msg,
                     has_auth_issue=True,
                 )
@@ -226,7 +256,7 @@ class GitHubService:
                 return GitHubConnectionStatus(
                     is_connected=True,
                     username=stored_username,
-                    auth_method="Personal Access Token (Keyring)",
+                    auth_method=token_auth_label,
                     message=f"Saved token for @{stored_username} ({msg})",
                     has_auth_issue=True,
                 )
@@ -320,10 +350,68 @@ class GitHubService:
         """Open default web browser directly to pre-filled GitHub PAT generation page."""
         safe_open_external_url(GITHUB_TOKEN_CREATION_URL)
 
-    def verify_token(self, token: str) -> tuple[bool, str, str]:
-        """Validate a GitHub token via GET https://api.github.com/user.
+    def _resolve_fallback_username(self) -> str:
+        """Resolve a sensible display username for tokens restricted on GET /user."""
+        if shutil.which("git"):
+            with contextlib.suppress(Exception):
+                res = subprocess.run(
+                    ["git", "config", "--get", "github.user"],
+                    env=_non_interactive_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    **_get_subprocess_kwargs(),
+                )
+                gh_cfg = str(res.stdout.strip())
+                if gh_cfg:
+                    return gh_cfg
 
-        Returns (is_valid, username, error_message).
+        with contextlib.suppress(Exception):
+            for rec in self._state_store.load_repositories():
+                if not rec.path.exists() or not shutil.which("git"):
+                    continue
+                res = subprocess.run(
+                    ["git", "remote", "get-url", "origin"],
+                    cwd=str(rec.path),
+                    env=_non_interactive_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    **_get_subprocess_kwargs(),
+                )
+                match = re.search(r"github\.com[:/]([^/]+)/[^/]+", str(res.stdout).strip())
+                if match:
+                    return str(match.group(1))
+
+        return "GitHub User"
+
+    def _verify_rate_limit_fallback(self, token: str) -> tuple[bool, str, str]:
+        """Fallback validation for Fine-Grained PATs lacking account-read (/user) permission."""
+        req = urllib.request.Request(
+            GITHUB_API_RATE_LIMIT_URL,
+            headers=_github_api_headers(token),
+        )
+        try:
+            with urllib.request.urlopen(
+                req, timeout=8.0, context=create_verified_ssl_context()
+            ):
+                return True, self._resolve_fallback_username(), ""
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                return False, "", "Invalid GitHub token. Please verify token permissions."
+            return False, "", redact_secrets(f"GitHub API error (HTTP {exc.code}): {exc.reason}")
+        except urllib.error.URLError as exc:
+            return False, "", redact_secrets(f"Network connection error: {exc.reason}")
+        except Exception as exc:
+            return False, "", redact_secrets(f"Verification failed: {exc}")
+
+    def verify_token(self, token: str) -> tuple[bool, str, str]:
+        """Validate Classic, Fine-Grained, or OAuth GitHub tokens safely.
+
+        Accepts tokens without `X-OAuth-Scopes` headers, accepts minimal `repo`-only
+        classic tokens, and falls back to `GET /rate_limit` when a tightly scoped
+        Fine-Grained PAT returns HTTP 403 on `GET /user`.
+        Returns `(is_valid, username, error_message)`.
         """
         token = token.strip()
         if not token:
@@ -331,11 +419,7 @@ class GitHubService:
 
         req = urllib.request.Request(
             GITHUB_API_USER_URL,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "User-Agent": "GitHelper-Desktop-App",
-                "Accept": "application/vnd.github+json",
-            },
+            headers=_github_api_headers(token),
         )
 
         try:
@@ -343,11 +427,13 @@ class GitHubService:
                 req, timeout=8.0, context=create_verified_ssl_context()
             ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                username = str(data.get("login", ""))
+                username = str(data.get("login", "")).strip() or self._resolve_fallback_username()
                 return True, username, ""
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 return False, "", "Invalid GitHub token. Please verify token permissions."
+            if e.code == 403:
+                return self._verify_rate_limit_fallback(token)
             return False, "", redact_secrets(f"GitHub API error (HTTP {e.code}): {e.reason}")
         except urllib.error.URLError as e:
             return False, "", redact_secrets(f"Network connection error: {e.reason}")
@@ -359,23 +445,27 @@ class GitHubService:
     def connect_with_token(self, token: str) -> tuple[bool, str, str]:
         """Verify and persist a GitHub token securely in keyring (never plaintext SQLite)."""
         clean_token = token.strip()
-        valid, username, err = self.verify_token(clean_token)
-        if not valid:
-            return False, "", err
+        try:
+            valid, username, err = self.verify_token(clean_token)
+            if not valid:
+                return False, "", err
 
-        self._set_keyring_token(clean_token)
+            auth_label = get_token_auth_method_label(clean_token)
+            self._set_keyring_token(clean_token)
 
-        settings = self._state_store.load_settings()
-        settings.github_token = ""  # Never store tokens in plaintext SQLite
-        settings.github_username = username
-        settings.github_auth_method = "Personal Access Token (Keyring)"
-        settings.github_disconnected = False
-        self._state_store.save_settings(settings)
+            settings = self._state_store.load_settings()
+            settings.github_token = ""  # Never store tokens in plaintext SQLite
+            settings.github_username = username
+            settings.github_auth_method = auth_label
+            settings.github_disconnected = False
+            self._state_store.save_settings(settings)
 
-        self._cached_repos.clear()
-        self.invalidate_status_cache()
-        logger.info(f"GitHub connected successfully for user @{username}")
-        return True, username, "GitHub connected successfully."
+            self._cached_repos.clear()
+            self.invalidate_status_cache()
+            logger.info(f"GitHub connected successfully for user @{username} ({auth_label})")
+            return True, username, "GitHub connected successfully."
+        finally:
+            clean_token = ""
 
     def connect_with_system_auth(self) -> tuple[bool, str, str]:
         """Explicitly connect using existing GitHub CLI, SSH key, or Git Credential Manager."""

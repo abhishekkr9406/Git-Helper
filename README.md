@@ -69,7 +69,7 @@ Visit the **[Latest GitHub Release](https://github.com/abhishekkr9406/Git-Helper
 ## Quick Start (2-Minute Guide)
 
 1. **Launch GitHelper** from the Start Menu or Desktop shortcut.
-2. **Connect GitHub:** Click the circular **Account icon** at the top-right → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page (`repo,workflow,read:user`)—click **Generate token**, copy it, paste it into GitHelper, and click **Connect**.
+2. **Connect GitHub:** Click the circular **Account icon** at the top-right → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page (`repo,workflow,read:user`) and shows a step-by-step **Visual Guide** inside the dialog—click **Generate token**, copy it, click **Paste** in GitHelper, and click **Connect** (Classic `repo`-only tokens and Fine-Grained `Contents: Read and write` tokens are also supported).
 3. **Add a Project Folder:** Click **+ Add Folder** and pick any local folder or Git repository.
 4. **Select Files & Save:** Review checked items in **Files to Save**, enter a short message (plus optional tag like `v1.0.0`), and click **Commit & Push**.
 
@@ -102,8 +102,10 @@ Switch to **Versions / History** to inspect recent commits (`SHA`, message, date
 - **Temporary Recovery Snapshots:** Automatically captures lightweight bounded ZIP snapshots while you work (respecting exclusions like `.git`, `.venv`, `node_modules`) and surfaces uncleaned shutdown recovery prompts at startup with configurable retention days and **Purge Expired Snapshots**.
 - **Deep File Recovery (Recuva Add-on — Optional & Unbundled):** Detects an existing user installation (`recuva64.exe` / `recuva.exe`) or lets you locate `Recuva.exe` manually to launch it on demand. If not installed, **Get Official Recuva** opens Piriform/CCleaner's official page in your browser—GitHelper never bundles or redistributes proprietary Recuva binaries.
 
-### 5. Companion Integrations
-- **Authentication Providers:** Primary 1-click **Personal Access Token** stored in Windows Credential Manager, plus explicit optional fallback for existing **GitHub CLI (`gh`)**, **SSH keys**, or **Git Credential Manager**, and 1-click **Switch to HTTPS** conversion on SSH remotes.
+### 5. Companion Integrations & Flexible Authentication
+- **Classic, Fine-Grained & OAuth Tokens (OS Keyring):** Works with full Classic tokens (`repo`, `workflow`, `read:user`), minimal `repo`-only Classic tokens, tightly scoped Fine-Grained tokens (`github_pat_...` with `Contents: Read and write`—automatically falling back to `/rate_limit` if `/user` is restricted), and OAuth tokens (`gho_...`). All tokens live strictly in Windows Credential Manager.
+- **Built-In Visual Guide & Existing Credentials:** The Connect dialog bundles an offline 3-step visual screenshot guide, instant token-type recognition, 1-click clipboard **Paste**, and explicit fallback for existing **GitHub CLI (`gh`)**, **SSH keys**, or **Git Credential Manager**, plus 1-click **Switch to HTTPS** on SSH remotes.
+- **Optional Passwordless Browser Login (OAuth Device Flow):** Maintainers packaging custom builds can set `GITHUB_OAUTH_CLIENT_ID` in `src/githelper/common/oauth_config.py` using any public GitHub OAuth App Client ID (Device Flow requires **no** client secret). When configured, users get a 1-click **Sign in with GitHub in Browser** flow using a short verification code; when empty, the Guided Token Wizard is shown cleanly with zero extra clutter.
 
 ### 6. Settings, System Tray & Accessibility Themes
 - **General:** Windows auto-startup (`HKCU\...\Run` registering `"<path>\GitHelper.exe" --autostart`), start minimized to tray (`--autostart` / `--minimized`), desktop notifications, pre-push confirmation, safety warnings, and tray status dot.

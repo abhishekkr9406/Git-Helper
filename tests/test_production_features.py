@@ -1231,4 +1231,260 @@ def test_workflow_scope_and_non_fast_forward_push_error_classification() -> None
         git_client._handle_git_error(res_nff, "git push")
 
 
+def test_clean_token_url_and_bundled_guide_asset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Token creation URL is strictly clean and token_guide.png resolves from source and _MEIPASS."""
+    import sys
+
+    from githelper.assets import get_token_guide_path
+    from githelper.git_integration.github_service import get_token_creation_url
+
+    url = get_token_creation_url()
+    assert url == "https://github.com/settings/tokens/new?description=GitHelper&scopes=repo,workflow,read:user"
+    assert not any(ch in url for ch in "[]() \t\r\n")
+
+    # Source resolution
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    src_asset = get_token_guide_path()
+    assert src_asset.exists()
+    assert src_asset.name == "token_guide.png"
+    assert src_asset.stat().st_size > 1000
+
+    # PyInstaller _MEIPASS resolution
+    bundled = tmp_path / "meipass" / "githelper" / "assets" / "token_guide.png"
+    bundled.parent.mkdir(parents=True, exist_ok=True)
+    bundled.write_bytes(src_asset.read_bytes())
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "meipass"), raising=False)
+    assert get_token_guide_path() == bundled
+
+
+def test_all_token_types_and_rate_limit_fallback_supported(tmp_path: Path) -> None:
+    """Classic minimal/full PATs, Fine-Grained PATs (no X-OAuth-Scopes, 403 /user), and gho_ connect."""
+    import base64
+    import io
+    import json
+    import urllib.error
+
+    store = StateStore(tmp_path / "tokens.db")
+    gh = GitHubService(store)
+    vault: dict[str, str] = {}
+
+    def _mock_open_for_case(
+        token_expect: str,
+        user_code: int,
+        user_body: dict[str, object] | None = None,
+        headers_out: dict[str, str] | None = None,
+        rate_limit_ok: bool = True,
+    ) -> object:
+        def _fake_urlopen(req: object, timeout: float = 8.0, context: object = None) -> object:
+            _ = (timeout, context)
+            req_url = getattr(req, "full_url", "")
+            req_headers = {k.lower(): v for k, v in getattr(req, "headers", {}).items()}
+            assert req_headers.get("authorization") == f"Bearer {token_expect}"
+            if headers_out is not None:
+                headers_out.update(req_headers)
+            if req_url.endswith("/user"):
+                if user_code == 200:
+                    resp = MagicMock()
+                    resp.__enter__.return_value = resp
+                    resp.read.return_value = json.dumps(user_body or {"login": "octo"}).encode("utf-8")
+                    # Explicitly omit X-OAuth-Scopes header (matches Fine-Grained PAT)
+                    resp.headers = {}
+                    return resp
+                raise urllib.error.HTTPError(
+                    req_url, user_code, "Forbidden", hdrs=None, fp=io.BytesIO(b"{}")  # type: ignore[arg-type]
+                )
+            if req_url.endswith("/rate_limit"):
+                if rate_limit_ok:
+                    resp = MagicMock()
+                    resp.__enter__.return_value = resp
+                    resp.read.return_value = b'{"resources":{"core":{"limit":5000}}}'
+                    return resp
+                raise urllib.error.HTTPError(
+                    req_url, 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b"{}")  # type: ignore[arg-type]
+                )
+            raise AssertionError(f"Unexpected URL: {req_url}")
+
+        return _fake_urlopen
+
+    with (
+        patch.object(gh, "_set_keyring_token", side_effect=lambda t: vault.__setitem__("tok", t)),
+        patch.object(gh, "_get_keyring_token", side_effect=lambda: vault.get("tok", "")),
+        patch.object(gh, "_delete_keyring_token", side_effect=lambda: vault.pop("tok", None)),
+    ):
+        # 1. Minimal Classic repo-only PAT (no X-OAuth-Scopes workflow required)
+        tok_classic_min = "ghp_minimalRepoOnlyToken1234567890"
+        seen_headers: dict[str, str] = {}
+        with patch(
+            "githelper.git_integration.github_service.urllib.request.urlopen",
+            side_effect=_mock_open_for_case(tok_classic_min, 200, {"login": "classic_min"}, seen_headers),
+        ):
+            ok, user, err = gh.connect_with_token(tok_classic_min)
+            assert (ok, user, err) == (True, "classic_min", "GitHub connected successfully.")
+            assert seen_headers.get("x-github-api-version") == "2022-11-28"
+            st = gh.get_connection_status(force_refresh=True)
+            assert st.is_connected is True
+            assert "Classic Token" in st.auth_method
+
+        # 2. Full Classic PAT
+        tok_classic_full = "ghp_fullClassicWorkflowToken123456"
+        with patch(
+            "githelper.git_integration.github_service.urllib.request.urlopen",
+            side_effect=_mock_open_for_case(tok_classic_full, 200, {"login": "classic_full"}),
+        ):
+            ok, user, _ = gh.connect_with_token(tok_classic_full)
+            assert ok is True and user == "classic_full"
+            assert "Classic Token" in gh.get_connection_status(force_refresh=True).auth_method
+
+        # 3. Fine-Grained PAT returning 200 on /user without X-OAuth-Scopes
+        tok_fg_200 = "github_pat_11ABC_fine_grained_token_200"
+        with patch(
+            "githelper.git_integration.github_service.urllib.request.urlopen",
+            side_effect=_mock_open_for_case(tok_fg_200, 200, {"login": "fg_user"}),
+        ):
+            ok, user, _ = gh.connect_with_token(tok_fg_200)
+            assert ok is True and user == "fg_user"
+            assert "Fine-Grained Token" in gh.get_connection_status(force_refresh=True).auth_method
+
+        # 4. Tightly scoped Fine-Grained PAT returning 403 on /user -> /rate_limit fallback
+        tok_fg_403 = "github_pat_11XYZ_contents_only_403_fallback"
+        with patch(
+            "githelper.git_integration.github_service.urllib.request.urlopen",
+            side_effect=_mock_open_for_case(tok_fg_403, 403, rate_limit_ok=True),
+        ), patch.object(gh, "_resolve_fallback_username", return_value="GitHub User"):
+            ok, user, _ = gh.connect_with_token(tok_fg_403)
+            assert ok is True and user == "GitHub User"
+            st = gh.get_connection_status(force_refresh=True)
+            assert st.is_connected is True
+            assert "Fine-Grained Token" in st.auth_method
+
+        # 5. OAuth / Device token (gho_...) + git env injection check
+        tok_oauth = "gho_deviceFlowOAuthToken987654321"
+        with patch(
+            "githelper.git_integration.github_service.urllib.request.urlopen",
+            side_effect=_mock_open_for_case(tok_oauth, 200, {"login": "oauth_user"}),
+        ):
+            ok, user, _ = gh.connect_with_token(tok_oauth)
+            assert ok is True and user == "oauth_user"
+            assert "GitHub Sign-In" in gh.get_connection_status(force_refresh=True).auth_method
+
+        for sample_tok in (tok_classic_min, tok_fg_403, tok_oauth):
+            env: dict[str, str] = {}
+            with patch("githelper.git_integration.git_client._get_keyring_token_raw", return_value=sample_tok):
+                injected = git_client._inject_keyring_github_auth(env)
+            expected_b64 = base64.b64encode(f"x-access-token:{sample_tok}".encode()).decode("ascii")
+            assert injected is True
+            assert env.get("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+            assert env.get("GIT_CONFIG_VALUE_0") == f"AUTHORIZATION: basic {expected_b64}"
+
+
+def test_github_device_flow_state_machine_and_dialog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Device flow handles pending -> slow_down -> access_token, expiry, cancel, and UI state."""
+    import json
+    import threading
+
+    from githelper.common import oauth_config
+    from githelper.git_integration import device_auth
+    from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
+    from githelper.ui.theme_manager import ThemeMode, apply_theme
+
+    # 1. Code request + poll state machine: authorization_pending -> slow_down -> access_token
+    responses = [
+        {"device_code": "dc_secret_123", "user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device", "expires_in": 900, "interval": 1},
+        {"error": "authorization_pending"},
+        {"error": "slow_down", "interval": 3},
+        {"access_token": "gho_approved_device_token_777"},
+    ]
+    call_idx = {"i": 0}
+    sleeps: list[float] = []
+
+    def _fake_urlopen(req: object, timeout: float = 10.0, context: object = None) -> object:
+        _ = (req, timeout, context)
+        payload = responses[call_idx["i"]]
+        call_idx["i"] += 1
+        resp = MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        return resp
+
+    with patch("githelper.git_integration.device_auth.urllib.request.urlopen", side_effect=_fake_urlopen):
+        code = device_auth.request_device_code("Iv1.testclientid")
+        assert code.user_code == "ABCD-1234"
+        statuses: list[str] = []
+        res = device_auth.poll_for_device_token(
+            "Iv1.testclientid",
+            code,
+            on_status=lambda r: statuses.append(r.status),
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        assert res.status == "authorized"
+        assert res.access_token == "gho_approved_device_token_777"
+        assert statuses == ["pending", "slow_down"]
+        assert sleeps == [1.0, 1.0, 3.0]
+
+    # 2. Expired token handling
+    with patch(
+        "githelper.git_integration.device_auth._post_form_json",
+        return_value={"error": "expired_token"},
+    ):
+        expired = device_auth.poll_for_device_token(
+            "Iv1.testclientid",
+            code,
+            sleep_fn=lambda _: None,
+        )
+        assert expired.status == "expired"
+
+    # 3. Cancel handling
+    ev = threading.Event()
+    ev.set()
+    cancelled = device_auth.poll_for_device_token("Iv1.testclientid", code, cancel_event=ev)
+    assert cancelled.status == "cancelled"
+
+    # 4. ConnectGitHubDialog UI behavior with/without OAuth client ID + Visual Guide + Paste feedback
+    app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
+    store = StateStore(tmp_path / "ui_connect.db")
+    gh = GitHubService(store)
+
+    # Empty client ID hides Device Flow button cleanly
+    monkeypatch.setattr(oauth_config, "GITHUB_OAUTH_CLIENT_ID", "")
+    apply_theme(app, ThemeMode.LIGHT)
+    dlg = ConnectGitHubDialog(gh, open_browser=False)
+    assert dlg.device_frame.isHidden() is True
+    assert dlg.guide_image_frame.isHidden() is False
+    assert dlg.guide_image_label.pixmap() is not None and not dlg.guide_image_label.pixmap().isNull()
+
+    # Toggle guide visibility & simple token tip
+    dlg.guide_toggle_btn.click()
+    assert dlg.guide_image_frame.isHidden() is True
+    dlg.guide_toggle_btn.click()
+    assert dlg.guide_image_frame.isHidden() is False
+    dlg.simple_tip_btn.click()
+    assert dlg.simple_tip_panel.isHidden() is False
+
+    # Paste + live token hint
+    clip = QApplication.clipboard()
+    assert clip is not None
+    clip.setText("github_pat_11_pasted_test_value")
+    dlg.paste_btn.click()
+    assert dlg.token_input.text() == "github_pat_11_pasted_test_value"
+    assert "Fine-Grained GitHub Token detected" in dlg.token_hint_label.text()
+    dlg.token_input.setText("ghp_123456")
+    assert "Classic GitHub Token detected" in dlg.token_hint_label.text()
+    dlg.token_input.setText("gho_123456")
+    assert "GitHub OAuth Token detected" in dlg.token_hint_label.text()
+    dlg.token_input.setText("custom_value")
+    assert "usually start with ghp_ or github_pat_" in dlg.token_hint_label.text()
+    dlg.close()
+
+    # Non-empty OAuth client ID displays Device Flow panel cleanly in Dark / High Contrast themes
+    monkeypatch.setattr(oauth_config, "GITHUB_OAUTH_CLIENT_ID", "Iv1.demoClientId")
+    apply_theme(app, ThemeMode.HIGH_CONTRAST_DARK)
+    dlg_dev = ConnectGitHubDialog(gh, open_browser=False)
+    assert dlg_dev.device_frame.isHidden() is False
+    assert dlg_dev.device_login_btn.isHidden() is False
+    dlg_dev.close()
+    apply_theme(app, ThemeMode.DARK)
+
+
+
 

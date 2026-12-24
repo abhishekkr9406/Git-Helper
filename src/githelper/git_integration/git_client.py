@@ -278,9 +278,9 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
         "refusing to allow" in stderr_lower and "workflow" in stderr_lower
     ):
         raise GitAuthError(
-            "Your GitHub token does not have the `workflow` permission required to push "
-            "`.github/workflows/` files. Reconnect GitHub using a token with "
-            "`repo`, `workflow`, and `read:user` scopes."
+            "Your GitHub token connected fine, but pushing files inside `.github/workflows/` "
+            "requires the `workflow` permission (Classic token: check `workflow`; Fine-Grained token: "
+            "Workflows = Read and write). Reconnect GitHub to upgrade your token, or uncheck workflow files."
         )
 
     if any(

@@ -36,6 +36,7 @@ Thumbs.db
 
 # PyInstaller
 *.spec
+!GitHelper.spec
 
 # GitHelper local state (never commit user data)
 *.db
