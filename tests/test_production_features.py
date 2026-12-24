@@ -351,14 +351,14 @@ def test_non_git_folder_initialization_and_version_export(tmp_path: Path) -> Non
     subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(folder), check=True)
 
     sha = git_client.selective_stage_and_commit(folder, "First notes backup", ["notes.txt"])
-    git_client.create_tag(folder, "v1.0.0", commit_hash=sha, push_tag=False)
+    git_client.create_tag(folder, "v1.1.0", commit_hash=sha, push_tag=False)
 
     history = git_client.get_commit_history(folder)
     assert len(history) == 1
     assert history[0].short_hash == sha[:7]
-    assert "v1.0.0" in history[0].tags
+    assert "v1.1.0" in history[0].tags
 
-    # Modify working tree; export v1.0.0 copy non-destructively without touching working tree
+    # Modify working tree; export v1.1.0 copy non-destructively without touching working tree
     (folder / "notes.txt").write_text("newer local draft\n")
     export_dest = tmp_path / "Exports"
     export_dest.mkdir()
@@ -1177,12 +1177,18 @@ def test_source_tree_has_zero_dangerous_constructs_or_personal_paths() -> None:
         (re.compile(r"\bpickle\."), "pickle."),
         (re.compile(r"yaml\.load\("), "yaml.load("),
         (re.compile(r"QTcpServer|QUdpSocket|HTTPServer|0\.0\.0\.0|\.bind\("), "network listener"),
-        (re.compile(r"D:\\\\?Project|C:\\\\?Users\\\\?Abhishek|abhishekkr9406", re.IGNORECASE), "personal path/username"),
+        (re.compile(r"D:\\\\?Project|C:\\\\?Users\\\\?Abhishek", re.IGNORECASE), "personal filesystem path"),
     ]
+    personal_user_re = re.compile(r"abhishekkr9406", re.IGNORECASE)
     for py_file in src_root.rglob("*.py"):
         text = py_file.read_text(encoding="utf-8")
         for pat, desc in banned:
             assert pat.search(text) is None, f"Disallowed {desc} found in {py_file}"
+        # Only core/updater.py may reference the official public GitHub Releases slug
+        if py_file.name != "updater.py":
+            assert personal_user_re.search(text) is None, (
+                f"Unexpected developer username found in {py_file}"
+            )
 
         tree = ast.parse(text, filename=str(py_file))
         for node in ast.walk(tree):
@@ -1484,6 +1490,452 @@ def test_github_device_flow_state_machine_and_dialog(tmp_path: Path, monkeypatch
     assert dlg_dev.device_login_btn.isHidden() is False
     dlg_dev.close()
     apply_theme(app, ThemeMode.DARK)
+
+
+def test_version_is_1_1_1_across_app_and_packaging(tmp_path: Path) -> None:
+    """App, QApplication, pyproject.toml, Inno Setup, and build script agree cleanly on 1.1.1."""
+    import tomllib
+
+    import githelper
+    from githelper.common.constants import APP_VERSION
+
+    repo_root = Path(__file__).resolve().parent.parent
+    assert githelper.__version__ == "1.1.1"
+    assert APP_VERSION == "1.1.1"
+
+    with open(repo_root / "pyproject.toml", "rb") as f:
+        pyproject_ver = tomllib.load(f)["project"]["version"]
+    assert pyproject_ver == "1.1.1"
+
+    iss_text = (repo_root / "installer" / "GitHelper.iss").read_text(encoding="utf-8")
+    assert '#define AppVersion "1.1.1"' in iss_text
+    assert "AppId={{8D7B2B1C-5E49-4F0A-91D4-4F92C51B2E01}" in iss_text
+    assert "UsePreviousAppDir=yes" in iss_text
+    assert "UsePreviousGroup=yes" in iss_text
+    assert "UsePreviousTasks=yes" in iss_text
+    assert "AppMutex=GitHelper_SingleInstance_Mutex_Key" in iss_text
+    assert "CloseApplications=force" in iss_text
+    assert "RestartApplications=yes" in iss_text
+
+    # No hardcoded stale version strings in app source, build script, or release workflow
+    for py_file in (repo_root / "src" / "githelper").rglob("*.py"):
+        content = py_file.read_text(encoding="utf-8")
+        assert "1.0.0" not in content, f"Stale 1.0.0 in {py_file}"
+        assert "1.1.0" not in content, f"Stale 1.1.0 in {py_file}"
+    build_bat = (repo_root / "scripts" / "build.bat").read_text(encoding="utf-8")
+    assert "1.0.0" not in build_bat and "1.1.0" not in build_bat
+
+    # Orchestrator sets QApplication.applicationVersion() to 1.1.1
+    app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
+    with patch("githelper.app.orchestrator.get_default_data_dir", return_value=tmp_path), \
+         patch("githelper.app.orchestrator.startup_manager.is_autostart_enabled", return_value=False), \
+         patch("githelper.app.orchestrator.SingleInstanceManager.is_primary_instance", return_value=True), \
+         patch("githelper.ui.tray_icon.GitHelperTrayIcon.show"), \
+         patch.object(app, "exec", return_value=0):
+        orch = Orchestrator(db_path=tmp_path / "ver.db")
+        try:
+            orch.run(["GitHelper.exe", "--autostart"])
+            assert app.applicationVersion() == "1.1.1"
+        finally:
+            orch.shutdown()
+
+
+def test_single_instance_quit_signal_and_orchestrator_quit_flag(tmp_path: Path) -> None:
+    """SingleInstanceManager handles fixed QUIT IPC payload and Orchestrator handles --quit cleanly."""
+    from PySide6.QtCore import QByteArray
+
+    from githelper.app.single_instance import SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceManager
+
+    _ = QApplication.instance() or QApplication([])
+    assert SINGLE_INSTANCE_MUTEX_NAME == "GitHelper_SingleInstance_Mutex_Key"
+
+    srv_name = "GitHelper_Test_Quit_IPC_v1"
+    primary = SingleInstanceManager(server_name=srv_name)
+    client = SingleInstanceManager(server_name=srv_name)
+    try:
+        assert primary.is_primary_instance(activate_if_running=False) is True
+        quit_events: list[bool] = []
+        primary.quit_requested.connect(lambda: quit_events.append(True))
+
+        sent = client.request_quit_running_instance(timeout_ms=1000)
+        assert sent is True
+
+        for _ in range(40):
+            QApplication.processEvents()
+            if quit_events:
+                break
+        assert quit_events == [True]
+
+        # Direct socket read unit test for QUIT vs garbage payload
+        bad_sock = MagicMock()
+        bad_sock.read.return_value = QByteArray(b"SHUTDOWN NOW")
+        bad_sock.bytesAvailable.return_value = 0
+        primary._handle_client_data(bad_sock)
+        assert quit_events == [True]
+    finally:
+        client.close()
+        primary.close()
+        QApplication.processEvents()
+
+    # Orchestrator --quit returns 0 immediately without starting UI
+    orch_quit = Orchestrator(db_path=tmp_path / "quit_only.db")
+    try:
+        with patch("githelper.app.single_instance.SingleInstanceManager.request_quit_running_instance", return_value=False) as mock_q:
+            rc = orch_quit.run(["GitHelper.exe", "--quit"])
+            assert rc == 0
+            mock_q.assert_called_once()
+    finally:
+        orch_quit.shutdown()
+
+
+def test_updater_semver_mode_detection_and_strict_sha256_verification(tmp_path: Path) -> None:
+    """Updater compares semver, detects installed vs standalone assets, and strictly enforces SHA-256."""
+    import hashlib
+
+    from githelper.core import updater
+
+    # Semver comparison
+    assert updater.is_newer_version("v1.1.1", "1.1.0") is True
+    assert updater.is_newer_version("1.2.0", "1.1.1") is True
+    assert updater.is_newer_version("v1.1.1", "1.1.1") is False
+    assert updater.is_newer_version("1.0.0", "1.1.1") is False
+
+    # Redirect / URL allowlist
+    assert updater.is_safe_release_url("https://github.com/abhishekkr9406/Git-Helper/releases/latest") is True
+    assert updater.is_safe_release_url("https://objects.githubusercontent.com/github-production-release/GitHelper.exe") is True
+    assert updater.is_safe_release_url("http://github.com/insecure") is False
+    assert updater.is_safe_release_url("https://evil.example.com/GitHelper.exe") is False
+
+    # Install mode detection: installed (unins000.exe sibling) vs standalone
+    inst_dir = tmp_path / "InstalledApp"
+    inst_dir.mkdir()
+    inst_exe = inst_dir / "GitHelper.exe"
+    inst_exe.write_bytes(b"exe")
+    (inst_dir / "unins000.exe").write_bytes(b"unins")
+    mode_inst, path_inst = updater.detect_install_mode(inst_exe)
+    assert mode_inst == "installed" and path_inst == inst_dir
+
+    port_dir = tmp_path / "PortableApp"
+    port_dir.mkdir()
+    port_exe = port_dir / "GitHelper.exe"
+    port_exe.write_bytes(b"exe")
+    with patch("githelper.core.updater._is_registered_install_dir", return_value=False):
+        mode_port, path_port = updater.detect_install_mode(port_exe)
+    assert mode_port == "standalone" and path_port == port_exe
+
+    # Asset selection per mode
+    release = updater.ReleaseInfo(
+        tag_name="v1.2.0",
+        version="1.2.0",
+        html_url="https://github.com/abhishekkr9406/Git-Helper/releases/tag/v1.2.0",
+        body="Release notes",
+        assets=(
+            updater.ReleaseAsset(
+                name="GitHelper-Setup-v1.2.0.exe",
+                download_url="https://github.com/abhishekkr9406/Git-Helper/releases/download/v1.2.0/GitHelper-Setup-v1.2.0.exe",
+                size=100,
+            ),
+            updater.ReleaseAsset(
+                name="GitHelper.exe",
+                download_url="https://github.com/abhishekkr9406/Git-Helper/releases/download/v1.2.0/GitHelper.exe",
+                size=80,
+            ),
+            updater.ReleaseAsset(
+                name="SHA256SUMS.txt",
+                download_url="https://github.com/abhishekkr9406/Git-Helper/releases/download/v1.2.0/SHA256SUMS.txt",
+                size=64,
+            ),
+        ),
+    )
+    inst_bin, inst_sums = updater.select_release_assets(release, "installed")
+    assert inst_bin is not None and inst_bin.name == "GitHelper-Setup-v1.2.0.exe"
+    assert inst_sums is not None and inst_sums.name == "SHA256SUMS.txt"
+
+    port_bin, port_sums = updater.select_release_assets(release, "standalone")
+    assert port_bin is not None and port_bin.name == "GitHelper.exe"
+    assert port_sums is not None
+
+    # SHA-256 verification: matching hash succeeds; tampered or missing hash aborts & cleans up
+    payload_bytes = b"verified-githelper-binary-content"
+    good_hash = hashlib.sha256(payload_bytes).hexdigest()
+    good_sums = f"\ufeff{good_hash}  GitHelper.exe\n"
+
+    dl_dir_ok = tmp_path / "dl_ok"
+
+    def _mock_dl_good(
+        url: str,
+        dest_path: Path | None = None,
+        **_kwargs: object,
+    ) -> bytes:
+        if url.endswith("SHA256SUMS.txt"):
+            return good_sums.encode("utf-8")
+        assert dest_path is not None
+        dest_path.write_bytes(payload_bytes)
+        return b""
+
+    with patch("githelper.core.updater._download_with_retry", side_effect=_mock_dl_good):
+        ok, path_out, resolved_mode, err = updater.download_and_verify_release(
+            release, mode="standalone", download_dir=dl_dir_ok
+        )
+    assert ok is True and err == "" and resolved_mode == "standalone"
+    assert path_out is not None and path_out.exists()
+
+    # Tampered binary must fail and delete the temp file
+    dl_dir_bad = tmp_path / "dl_bad"
+
+    def _mock_dl_tampered(
+        url: str,
+        dest_path: Path | None = None,
+        **_kwargs: object,
+    ) -> bytes:
+        if url.endswith("SHA256SUMS.txt"):
+            return good_sums.encode("utf-8")
+        assert dest_path is not None
+        dest_path.write_bytes(b"TAMPERED_MALICIOUS_PAYLOAD")
+        return b""
+
+    with patch("githelper.core.updater._download_with_retry", side_effect=_mock_dl_tampered):
+        ok_bad, path_bad, _m, err_bad = updater.download_and_verify_release(
+            release, mode="standalone", download_dir=dl_dir_bad
+        )
+    assert ok_bad is False and path_bad is None
+    assert "mismatch" in err_bad.lower()
+    assert not (dl_dir_bad / "GitHelper.exe").exists()
+
+    # Standalone swap script generation includes backup + rollback + target replacement
+    ps_script = updater.write_standalone_swap_script(
+        downloaded_exe=path_out,
+        target_exe=port_exe,
+        parent_pid=999999,
+        relaunch_args=["--autostart"],
+        script_path=tmp_path / "swap.ps1",
+    )
+    ps_text = ps_script.read_text(encoding="utf-8")
+    assert "$BackupExe" in ps_text
+    assert "--autostart" in ps_text
+
+
+def test_is_busy_defers_auto_update_and_toggles_persist(tmp_path: Path) -> None:
+    """Orchestrator.is_busy() blocks mid-commit restart until idle, and Update toggles persist."""
+    from githelper.core import updater
+    from githelper.domain.models import ThemeMode
+    from githelper.ui.theme_manager import apply_theme
+
+    app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
+    apply_theme(app, ThemeMode.DARK)
+
+    db_path = tmp_path / "updater_ui.db"
+    store = StateStore(db_path)
+    gh = GitHubService(store)
+
+    # Toggle persistence in MainWindow Settings -> General -> Software Updates
+    with patch.object(gh, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win = MainWindow(state_store=store, github_service=gh)
+        assert win.chk_notify_updates.isChecked() is True
+        assert win.chk_auto_update.isChecked() is False
+
+        win.chk_notify_updates.setChecked(False)
+        win.chk_auto_update.setChecked(True)
+        QApplication.processEvents()
+
+        reloaded = store.load_settings()
+        assert reloaded.notify_on_updates is False
+        assert reloaded.auto_update_enabled is True
+        win.close()
+
+    # Busy deferral test on Orchestrator
+    with patch("githelper.app.orchestrator.get_default_data_dir", return_value=tmp_path):
+        orch = Orchestrator(db_path=db_path)
+        fake_rel = updater.ReleaseInfo(
+            tag_name="v1.2.0",
+            version="1.2.0",
+            html_url="https://github.com/abhishekkr9406/Git-Helper/releases/tag/v1.2.0",
+            body="Notes",
+            assets=(),
+        )
+        fake_file = tmp_path / "GitHelper.exe"
+        fake_file.write_bytes(b"ok")
+
+        orch._is_git_busy = True
+        assert orch.is_busy() is True
+
+        with patch.object(orch, "_execute_update_and_exit") as mock_exec:
+            applied_now = orch.request_apply_update(fake_rel, fake_file, "standalone", silent=True)
+            assert applied_now is False
+            mock_exec.assert_not_called()
+            assert orch._deferred_update is not None
+
+            orch._is_git_busy = False
+            assert orch.is_busy() is False
+            orch._try_apply_deferred_update()
+            mock_exec.assert_called_once_with(fake_rel, fake_file, "standalone", True)
+
+        orch.shutdown()
+
+
+def test_sqlite_forward_migration_preserves_repos_and_settings(tmp_path: Path) -> None:
+    """Upgrading an older v1 SQLite database preserves every tracked repo, key, and setting."""
+    import sqlite3
+
+    legacy_db = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE repositories (
+            path TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            push_pending INTEGER NOT NULL DEFAULT 0,
+            last_commit_hash TEXT,
+            last_commit_time TIMESTAMP,
+            last_reminder_time TIMESTAMP,
+            snooze_until TIMESTAMP
+        );
+        CREATE TABLE app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE schema_version (
+            version INTEGER PRIMARY KEY
+        );
+        INSERT INTO schema_version (version) VALUES (1);
+        INSERT INTO repositories (path, display_name, status, push_pending)
+        VALUES ('C:/Users/Dev/MyProject', 'MyProject', 'idle', 1);
+        INSERT INTO app_settings (key, value) VALUES
+            ('github_username', 'octodev'),
+            ('quiet_hours_start', '23:00'),
+            ('quiet_hours_end', '07:00'),
+            ('theme_mode', 'light');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Open with v1.1.1 StateStore -> runs forward migrations idempotently
+    store = StateStore(legacy_db)
+    repos = store.load_repositories()
+    assert len(repos) == 1
+    assert repos[0].display_name == "MyProject"
+    assert repos[0].push_pending is True
+    assert repos[0].is_git_repo is True
+
+    settings = store.load_settings()
+    assert settings.github_username == "octodev"
+    assert settings.quiet_hours_start == "23:00"
+    assert settings.quiet_hours_end == "07:00"
+    assert settings.notify_on_updates is True
+    assert settings.auto_update_enabled is False
+
+    # Re-opening a second time must also remain completely idempotent
+    store2 = StateStore(legacy_db)
+    assert len(store2.load_repositories()) == 1
+
+
+def test_startup_handles_non_git_deleted_and_corrupted_repos_without_crashing(tmp_path: Path) -> None:
+    """MainWindow starts and switches cleanly with non-Git, missing, corrupted, and valid repos."""
+    from githelper.diagnostics.error_boundary import handle_uncaught_exception
+
+    _ = QApplication.instance() or QApplication([])
+
+    # 1. Plain non-Git folder EVEN with stale is_git_repo=True in SQLite
+    plain_dir = tmp_path / "plain_notes"
+    plain_dir.mkdir()
+    (plain_dir / "notes.txt").write_text("hello\n", encoding="utf-8")
+
+    store1 = StateStore(tmp_path / "non_git.db")
+    store1.save_repository(RepositoryRecord(path=plain_dir, display_name="plain_notes", is_git_repo=True))
+    gh1 = GitHubService(store1)
+    with patch.object(gh1, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win1 = MainWindow(state_store=store1, github_service=gh1)
+        win1.show()
+        QApplication.processEvents()
+        assert win1.non_git_guide_row.isVisible() is True
+        assert "Not a Git repository yet" in win1.non_git_lbl.text()
+        assert win1.missing_folder_card.isVisible() is False
+        assert win1.files_list.count() == 1
+        win1.close()
+
+    # 2. Missing / deleted folder on disk
+    deleted_dir = tmp_path / "moved_or_deleted"
+    store2 = StateStore(tmp_path / "deleted.db")
+    store2.save_repository(RepositoryRecord(path=deleted_dir, display_name="moved_or_deleted", is_git_repo=True))
+    gh2 = GitHubService(store2)
+    with patch.object(gh2, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win2 = MainWindow(state_store=store2, github_service=gh2)
+        win2.show()
+        QApplication.processEvents()
+        assert win2.missing_folder_card.isVisible() is True
+        assert "Folder not found on disk" in win2.missing_folder_desc.text()
+        assert win2.commit_push_btn.isEnabled() is False
+        assert win2.remove_repo_btn.isEnabled() is True
+
+        removed: list[Path] = []
+        win2.remove_repository_requested.connect(removed.append)
+        win2.missing_remove_btn.click()
+        assert removed == [deleted_dir]
+        win2.close()
+
+    # 3. Corrupted .git directory
+    corrupt_dir = tmp_path / "corrupt_repo"
+    (corrupt_dir / ".git").mkdir(parents=True)
+    (corrupt_dir / ".git" / "HEAD").write_text("CORRUPTED_GARBAGE", encoding="utf-8")
+
+    store3 = StateStore(tmp_path / "corrupt.db")
+    store3.save_repository(RepositoryRecord(path=corrupt_dir, display_name="corrupt_repo", is_git_repo=True))
+    gh3 = GitHubService(store3)
+    with patch.object(gh3, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win3 = MainWindow(state_store=store3, github_service=gh3)
+        win3.show()
+        QApplication.processEvents()
+        assert win3.non_git_guide_row.isVisible() is True
+        assert "corrupted" in win3.non_git_lbl.text().lower()
+        assert win3.commit_push_btn.isEnabled() is False
+        win3.close()
+
+    # 4. Mixed DB: deleted/invalid repo + valid Git repository -> switching works cleanly
+    valid_repo, _remote = _init_repo_with_remote(tmp_path, "valid_repo")
+    (valid_repo / "work.py").write_text("x = 1\n", encoding="utf-8")
+
+    store4 = StateStore(tmp_path / "mixed.db")
+    store4.save_repository(RepositoryRecord(path=deleted_dir, display_name="aa_deleted", is_git_repo=True))
+    store4.save_repository(RepositoryRecord(path=valid_repo, display_name="valid_repo", is_git_repo=True))
+    gh4 = GitHubService(store4)
+    with patch.object(gh4, "get_connection_status", return_value=GitHubConnectionStatus()):
+        win4 = MainWindow(state_store=store4, github_service=gh4)
+        win4.show()
+        QApplication.processEvents()
+
+        # Starts cleanly even if invalid/missing entry appears first
+        valid_idx = -1
+        for i in range(win4.repo_combo.count()):
+            if win4.repo_combo.itemData(i) == valid_repo:
+                valid_idx = i
+                break
+        assert valid_idx >= 0
+        win4.repo_combo.setCurrentIndex(valid_idx)
+        QApplication.processEvents()
+
+        assert win4.missing_folder_card.isVisible() is False
+        assert win4.repo_card.isVisible() is True
+        win4.commit_msg_input.setText("Save valid work")
+        assert win4.commit_push_btn.isEnabled() is True
+        win4.close()
+
+    # 5. Global exception boundary redacts secrets before logging/showing dialog
+    try:
+        raise RuntimeError("Push error using token ghp_SuperSecretTestValue12345")
+    except RuntimeError as exc:
+        with patch("PySide6.QtWidgets.QMessageBox.critical") as mock_crit:
+            handle_uncaught_exception(type(exc), exc, exc.__traceback__, show_dialog=True)
+            mock_crit.assert_called_once()
+            dialog_text = mock_crit.call_args[0][2]
+            assert "ghp_SuperSecretTestValue12345" not in dialog_text
+            assert "[REDACTED_GH_TOKEN]" in dialog_text
+
+
+
 
 
 

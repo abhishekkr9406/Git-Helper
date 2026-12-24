@@ -10,6 +10,7 @@ and dedicated, uncluttered sections:
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -53,6 +54,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from githelper.common.constants import APP_VERSION
 from githelper.common.security import safe_open_external_url
 from githelper.diagnostics.log_config import redact_secrets
 from githelper.diagnostics.logger import get_logger
@@ -81,6 +83,7 @@ from githelper.ui.dialogs.commit_push_dialog import (
 )
 from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
 from githelper.ui.dialogs.connect_repository_dialog import ConnectRepositoryDialog
+from githelper.ui.dialogs.update_dialog import UpdateAvailableDialog
 from githelper.ui.dialogs.version_history_dialogs import (
     CustomTriggerDialog,
     VersionChangesDialog,
@@ -98,6 +101,7 @@ from githelper.ui.widgets.toggle_switch import ToggleSwitch
 if TYPE_CHECKING:
     from PySide6.QtCore import QModelIndex, QPersistentModelIndex
 
+    from githelper.core.updater import ReleaseInfo
     from githelper.git_integration.github_service import GitHubService
     from githelper.persistence.state_store import StateStore
     from githelper.snapshot.snapshot_manager import SnapshotManager
@@ -159,6 +163,10 @@ class MainWindow(QMainWindow):
     add_repository_requested = Signal(Path)
     remove_repository_requested = Signal(Path)
     monitoring_pause_toggled = Signal(bool)
+    check_updates_requested = Signal()
+    install_update_requested = Signal(object)  # ReleaseInfo
+    apply_verified_update_requested = Signal(object, object, str)  # (ReleaseInfo, Path, mode)
+    operation_finished = Signal()
 
     def __init__(
         self,
@@ -180,9 +188,11 @@ class MainWindow(QMainWindow):
         self._theme_cards: dict[ThemeMode, tuple[QFrame, QRadioButton]] = {}
         self._preset_buttons: dict[str, QPushButton] = {}
         self._is_operating = False
+        self._active_modal_count = 0
         self._loading_ui = False
         self._files_expanded = True
         self._last_committed_sha = ""
+        self._latest_release: ReleaseInfo | None = None
         self._op_thread: QThread | None = None
         self._op_worker: QObject | None = None
         self._meta_thread: QThread | None = None
@@ -293,6 +303,29 @@ class MainWindow(QMainWindow):
 
         header_row.addWidget(self.account_container, 0, Qt.AlignmentFlag.AlignVCenter)
         right_col.addLayout(header_row)
+
+        # Subtle In-App Update Notification Banner (shown only when a newer release exists)
+        self.update_banner = QFrame(self)
+        self.update_banner.setObjectName("updateBanner")
+        ub_layout = QHBoxLayout(self.update_banner)
+        ub_layout.setContentsMargins(12, 8, 12, 8)
+        ub_layout.setSpacing(8)
+        self.update_banner_label = QLabel("", self.update_banner)
+        ub_layout.addWidget(self.update_banner_label, 1)
+        self.update_banner_now_btn = QPushButton("Update Now", self.update_banner)
+        self.update_banner_now_btn.setObjectName("primaryButton")
+        self.update_banner_now_btn.clicked.connect(self._on_update_now_clicked)
+        ub_layout.addWidget(self.update_banner_now_btn)
+        self.update_banner_details_btn = QPushButton("Release Notes", self.update_banner)
+        self.update_banner_details_btn.setObjectName("secondaryButton")
+        self.update_banner_details_btn.clicked.connect(self._on_update_details_clicked)
+        ub_layout.addWidget(self.update_banner_details_btn)
+        self.update_banner_dismiss_btn = QPushButton("Dismiss", self.update_banner)
+        self.update_banner_dismiss_btn.setObjectName("secondaryButton")
+        self.update_banner_dismiss_btn.clicked.connect(lambda: self.update_banner.setVisible(False))
+        ub_layout.addWidget(self.update_banner_dismiss_btn)
+        self.update_banner.setVisible(False)
+        right_col.addWidget(self.update_banner)
 
         self.content_stack = QStackedWidget(self)
         self.repo_view = self._build_repositories_view()
@@ -499,6 +532,38 @@ class MainWindow(QMainWindow):
         w_layout.addLayout(w_btn_row)
 
         layout.addWidget(self.welcome_card)
+
+        # Missing / Moved Folder Card (shown when saved repo path no longer exists on disk)
+        self.missing_folder_card = QFrame(self)
+        self.missing_folder_card.setObjectName("cardFrame")
+        mf_layout = QVBoxLayout(self.missing_folder_card)
+        mf_layout.setContentsMargins(20, 16, 20, 16)
+        mf_layout.setSpacing(10)
+
+        self.missing_folder_title = QLabel("Folder Not Found on Disk", self.missing_folder_card)
+        mf_font = QFont()
+        mf_font.setPointSize(13)
+        mf_font.setBold(True)
+        self.missing_folder_title.setFont(mf_font)
+        mf_layout.addWidget(self.missing_folder_title)
+
+        self.missing_folder_desc = QLabel(
+            "Folder not found on disk — it may have been moved or deleted.",
+            self.missing_folder_card,
+        )
+        self.missing_folder_desc.setWordWrap(True)
+        mf_layout.addWidget(self.missing_folder_desc)
+
+        mf_btn_row = QHBoxLayout()
+        self.missing_remove_btn = QPushButton("Remove from List", self.missing_folder_card)
+        self.missing_remove_btn.setObjectName("dangerButton")
+        self.missing_remove_btn.clicked.connect(self._on_remove_missing_repo_clicked)
+        mf_btn_row.addWidget(self.missing_remove_btn)
+        mf_btn_row.addStretch()
+        mf_layout.addLayout(mf_btn_row)
+
+        self.missing_folder_card.setVisible(False)
+        layout.addWidget(self.missing_folder_card)
 
         # Repository Details Card
         self.repo_card = QFrame(self)
@@ -751,7 +816,7 @@ class MainWindow(QMainWindow):
 
         self.tag_input = QLineEdit(self)
         self.tag_input.setFixedWidth(150)
-        self.tag_input.setPlaceholderText("Tag (e.g. v1.0.0)")
+        self.tag_input.setPlaceholderText("Tag (e.g. v1.1.1)")
         self.tag_input.setToolTip("Optional Git version tag created on commit & push")
         action_bar.addWidget(self.tag_input)
 
@@ -811,19 +876,30 @@ class MainWindow(QMainWindow):
         self._current_repo_meta = None
         self._refresh_selected_repo_details()
 
+    def _resolve_repo_health(
+        self, repo_path: Path, record: RepositoryRecord | None
+    ) -> tuple[bool, bool, bool, str]:
+        """Inspect folder existence, valid Git state, and corrupt `.git` state without raising."""
+        _ = record
+        exists_dir, is_valid_git, has_corrupt_git, msg = git_client.diagnose_repository_directory(repo_path)
+        return exists_dir, is_valid_git, has_corrupt_git, msg
+
+    def _on_remove_missing_repo_clicked(self) -> None:
+        if self._current_repo_path is not None:
+            self.remove_repository_requested.emit(self._current_repo_path)
+
     def _refresh_selected_repo_details(self) -> None:
-        """Refresh selected repository overview, Files to Save, and Versions / History."""
+        """Refresh selected repository overview, Files to Save, and Versions / History safely."""
         t = get_current_tokens()
         self._check_git_installation()
 
-        has_repo = bool(self._current_repo_path and self._current_repo_path.exists())
-        self.welcome_card.setVisible(not has_repo)
-        self.repo_card.setVisible(has_repo)
-        self.repo_work_tabs.setVisible(has_repo)
-        self.action_bar_widget.setVisible(has_repo)
-        self.remove_repo_btn.setEnabled(has_repo)
-
-        if not has_repo or self._current_repo_path is None:
+        if self._current_repo_path is None:
+            self.welcome_card.setVisible(True)
+            self.missing_folder_card.setVisible(False)
+            self.repo_card.setVisible(False)
+            self.repo_work_tabs.setVisible(False)
+            self.action_bar_widget.setVisible(False)
+            self.remove_repo_btn.setEnabled(False)
             self.repo_info_path.setText("Path: —")
             self.repo_info_remote.setText("Remote: —")
             self.repo_info_branch.setText("Branch: —")
@@ -845,13 +921,45 @@ class MainWindow(QMainWindow):
 
         record = self._get_current_record()
         repo_path = self._current_repo_path
+        exists_dir, is_git, has_corrupt_git, diag_msg = self._resolve_repo_health(repo_path, record)
+
+        if not exists_dir:
+            self.welcome_card.setVisible(False)
+            self.missing_folder_card.setVisible(True)
+            self.missing_folder_desc.setText(
+                f"{diag_msg}\n\nMissing path: {repo_path}"
+            )
+            self.repo_card.setVisible(False)
+            self.repo_work_tabs.setVisible(False)
+            self.action_bar_widget.setVisible(False)
+            self.remove_repo_btn.setEnabled(True)
+            self.files_list.clear()
+            self.commit_push_btn.setEnabled(False)
+            self.commit_msg_input.setEnabled(False)
+            self.tag_input.setEnabled(False)
+            self.open_gh_btn.setVisible(False)
+            return
+
+        self.welcome_card.setVisible(False)
+        self.missing_folder_card.setVisible(False)
+        self.repo_card.setVisible(True)
+        self.repo_work_tabs.setVisible(True)
+        self.action_bar_widget.setVisible(True)
+        self.remove_repo_btn.setEnabled(True)
+
         self.repo_info_path.setText(f"Path: {_elide_middle(str(repo_path), 46)}")
         self.repo_info_path.setToolTip(str(repo_path))
 
-        is_git = record.is_git_repo if record else git_client.is_git_repository(repo_path)
+        # Heal stale SQLite is_git_repo metadata cleanly when on-disk directory is non-git
+        if record is not None and not has_corrupt_git and record.is_git_repo != is_git:
+            record.is_git_repo = is_git
+            with contextlib.suppress(Exception):
+                self.state_store.save_repository(record)
+
         self.non_git_guide_row.setVisible(not is_git)
 
         if is_git:
+            self.init_git_btn.setVisible(False)
             try:
                 branch = git_client.get_current_branch(repo_path)
                 self.repo_info_branch.setText(f"Branch: {branch}")
@@ -924,10 +1032,38 @@ class MainWindow(QMainWindow):
 
             except Exception as e:
                 self.files_list.blockSignals(False)
-                logger.error(f"Failed to inspect repo {repo_path}: {e}")
-                self.changes_count_label.setText(f"Error inspecting repository: {e}")
+                safe_err = redact_secrets(str(e))
+                logger.error(f"Failed to inspect repo {repo_path}: {safe_err}")
+                self.repo_info_unpushed.setText(f"Status: ⚠ Could not inspect repository: {safe_err}")
+                self.repo_info_unpushed.setStyleSheet(f"color: {t.danger}; font-weight: 500;")
+                self.changes_count_label.setText(f"Repository error: {safe_err}")
+                self.files_list.clear()
+                self._set_files_expanded(False)
+
+        elif has_corrupt_git:
+            self.non_git_lbl.setText(diag_msg)
+            self.init_git_btn.setVisible(False)
+            self.repo_info_remote.setText("Remote: —")
+            self.repo_info_branch.setText("Branch: Invalid .git")
+            self.repo_info_destination.setText("Destination: <i>Corrupted Git directory</i>")
+            self.change_dest_btn.setText("Change Repository")
+            self.fork_badge_label.setVisible(False)
+            self.sync_fork_btn.setVisible(False)
+            self.update_pull_btn.setVisible(False)
+            self.switch_https_btn.setVisible(False)
+            self.publish_gh_btn.setVisible(False)
+            self.repo_info_unpushed.setText("Status: ⚠ .git metadata corrupted or unreadable")
+            self.repo_info_unpushed.setStyleSheet(f"color: {t.danger}; font-weight: 500;")
+            self.files_list.clear()
+            self.changes_count_label.setText("Corrupted .git directory")
+            self.files_empty_label.setText(diag_msg)
+            self._set_files_expanded(False)
 
         else:
+            self.non_git_lbl.setText(
+                "Not a Git repository yet — initialize Git (creates a default .gitignore) or Publish to GitHub."
+            )
+            self.init_git_btn.setVisible(True)
             self.repo_info_remote.setText("Remote: staging")
             self.repo_info_branch.setText("Branch: main (staging workspace)")
 
@@ -950,7 +1086,11 @@ class MainWindow(QMainWindow):
             self.repo_info_unpushed.setText("Status: Non-Git Folder (Initialize Git, Publish to GitHub, or Safe Staging)")
             self.repo_info_unpushed.setStyleSheet(f"color: {t.accent_text}; font-weight: 500;")
 
-            source_files = workspace_service.get_source_files(repo_path)
+            try:
+                source_files = workspace_service.get_source_files(repo_path)
+            except OSError as exc:
+                logger.warning(f"Failed reading non-git folder {repo_path}: {exc}")
+                source_files = []
             self.files_list.blockSignals(True)
             self.files_list.clear()
 
@@ -978,8 +1118,12 @@ class MainWindow(QMainWindow):
     def _update_fork_badge_ui(self, repo_path: Path, owner: str = "", repo_name: str = "") -> None:
         """Update visible `Forked` pill badge and Sync Fork button from API cache or local `upstream`."""
         t = get_current_tokens()
-        has_local_upstream = git_client.has_remote(repo_path, "upstream")
-        upstream_info = git_client.get_remote_info(repo_path, "upstream") if has_local_upstream else None
+        try:
+            has_local_upstream = git_client.has_remote(repo_path, "upstream")
+            upstream_info = git_client.get_remote_info(repo_path, "upstream") if has_local_upstream else None
+        except (GitError, OSError):
+            has_local_upstream = False
+            upstream_info = None
 
         meta = self._current_repo_meta
         if meta is None and owner and repo_name:
@@ -1041,14 +1185,19 @@ class MainWindow(QMainWindow):
         self.create_tag_btn.setEnabled(False)
         self.export_version_btn.setEnabled(False)
 
-        if not self._current_repo_path or not self._current_repo_path.exists():
+        if not self._current_repo_path:
             return
 
-        record = self._get_current_record()
-        is_git = record.is_git_repo if record else git_client.is_git_repository(self._current_repo_path)
+        exists_dir, is_git, has_corrupt_git, diag_msg = self._resolve_repo_health(
+            self._current_repo_path, self._get_current_record()
+        )
+        if not exists_dir:
+            return
         if not is_git:
             self.versions_info_label.setText(
-                "Initialize Git in this folder to view commit history, create tags, and export copies."
+                diag_msg
+                if has_corrupt_git
+                else "Initialize Git in this folder to view commit history, create tags, and export copies."
             )
             return
 
@@ -1127,7 +1276,10 @@ class MainWindow(QMainWindow):
         if not ok or not tag_name.strip():
             return
 
-        has_remote = git_client.has_remote(self._current_repo_path, "origin")
+        try:
+            has_remote = git_client.has_remote(self._current_repo_path, "origin")
+        except (GitError, OSError):
+            has_remote = False
         push_tag = False
         if has_remote:
             ans = QMessageBox.question(
@@ -1261,7 +1413,7 @@ class MainWindow(QMainWindow):
         return selected
 
     def _validate_action_state(self) -> None:
-        if not self._current_repo_path or not self._current_repo_path.exists():
+        if not self._current_repo_path:
             self.commit_push_btn.setEnabled(False)
             self.commit_push_btn.setText("🚀 Commit && Push")
             self.commit_msg_input.setEnabled(False)
@@ -1274,13 +1426,27 @@ class MainWindow(QMainWindow):
 
         record = self._get_current_record()
         repo_path = self._current_repo_path
-        is_git = record.is_git_repo if record else git_client.is_git_repository(repo_path)
+        exists_dir, is_git, has_corrupt_git, _diag_msg = self._resolve_repo_health(repo_path, record)
+        if not exists_dir or has_corrupt_git:
+            self.commit_push_btn.setText("⚠ Invalid Repository" if has_corrupt_git else "🚀 Commit && Push")
+            self.commit_msg_input.setEnabled(False)
+            self.tag_input.setEnabled(False)
+            self.commit_push_btn.setEnabled(False)
+            return
+
         msg = self.commit_msg_input.text().strip()
         selected_files = self._get_selected_files()
 
         if is_git:
-            changes = git_client.get_changed_files(repo_path)
-            unpushed = git_client.get_unpushed_count(repo_path)
+            try:
+                changes = git_client.get_changed_files(repo_path)
+                unpushed = git_client.get_unpushed_count(repo_path)
+            except (GitError, OSError):
+                self.commit_push_btn.setText("⚠ Repository Error")
+                self.commit_msg_input.setEnabled(False)
+                self.tag_input.setEnabled(False)
+                self.commit_push_btn.setEnabled(False)
+                return
             has_changes = len(changes) > 0
             has_unpushed = unpushed > 0
 
@@ -1356,17 +1522,27 @@ class MainWindow(QMainWindow):
 
         record = self._get_current_record()
         repo_path = self._current_repo_path
-        is_git = record.is_git_repo if record else git_client.is_git_repository(repo_path)
+        exists_dir, is_git, has_corrupt_git, diag_msg = self._resolve_repo_health(repo_path, record)
+        if not exists_dir or has_corrupt_git:
+            QMessageBox.warning(self, "Repository Unavailable", diag_msg)
+            return
         if is_git:
-            changes = git_client.get_changed_files(repo_path)
-            unpushed = git_client.get_unpushed_count(repo_path)
-            has_pending = len(changes) > 0 or unpushed > 0
+            try:
+                changes = git_client.get_changed_files(repo_path)
+                unpushed = git_client.get_unpushed_count(repo_path)
+                has_pending = len(changes) > 0 or unpushed > 0
+            except (GitError, OSError):
+                has_pending = False
         else:
-            has_pending = len(workspace_service.get_source_files(repo_path)) > 0
+            try:
+                has_pending = len(workspace_service.get_source_files(repo_path)) > 0
+            except OSError:
+                has_pending = False
 
         current_dest = record.remote_url if (record and record.remote_url) else ""
         if is_git and not current_dest:
-            current_dest = git_client.get_remote_url(repo_path, "origin")
+            with contextlib.suppress(GitError, OSError):
+                current_dest = git_client.get_remote_url(repo_path, "origin")
 
         if has_pending and current_dest and self.isVisible():
             reply = QMessageBox.question(
@@ -1497,12 +1673,19 @@ class MainWindow(QMainWindow):
 
         record = self._get_current_record()
         repo_path = self._current_repo_path
-        is_git = record.is_git_repo if record else git_client.is_git_repository(repo_path)
+        exists_dir, is_git, has_corrupt_git, diag_msg = self._resolve_repo_health(repo_path, record)
+        if not exists_dir or has_corrupt_git:
+            QMessageBox.warning(self, "Repository Unavailable", diag_msg)
+            return
 
         if is_git:
-            changes = git_client.get_changed_files(repo_path)
-            unpushed = git_client.get_unpushed_count(repo_path)
-            remote_info = git_client.get_remote_info(repo_path)
+            try:
+                changes = git_client.get_changed_files(repo_path)
+                unpushed = git_client.get_unpushed_count(repo_path)
+                remote_info = git_client.get_remote_info(repo_path)
+            except (GitError, OSError) as exc:
+                QMessageBox.warning(self, "Repository Inspection Failed", str(exc))
+                return
 
             if not remote_info.url:
                 QMessageBox.information(
@@ -1541,7 +1724,12 @@ class MainWindow(QMainWindow):
                     )
                     dialog.message_input.setText(msg)
                     dialog.reconnect_github_requested.connect(self.show_account_settings)
-                    res = dialog.exec()
+                    self._active_modal_count += 1
+                    try:
+                        res = dialog.exec()
+                    finally:
+                        self._active_modal_count = max(0, self._active_modal_count - 1)
+                        self.operation_finished.emit()
                     if res == CommitPushDialog.DialogCode.Accepted:
                         self.commit_msg_input.clear()
                         self.tag_input.clear()
@@ -1668,8 +1856,7 @@ class MainWindow(QMainWindow):
             self._op_thread.quit()
             self._op_thread.wait()
 
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         self._last_committed_sha = commit_hash
         t = get_current_tokens()
 
@@ -1771,8 +1958,7 @@ class MainWindow(QMainWindow):
             self._op_thread.quit()
             self._op_thread.wait()
 
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         t = get_current_tokens()
 
         if success:
@@ -1894,8 +2080,7 @@ class MainWindow(QMainWindow):
         if self._op_thread:
             self._op_thread.quit()
             self._op_thread.wait()
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         t = get_current_tokens()
         if commit_sha:
             self._last_committed_sha = commit_sha
@@ -1961,8 +2146,7 @@ class MainWindow(QMainWindow):
         if self._op_thread:
             self._op_thread.quit()
             self._op_thread.wait()
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         self.update_pull_btn.setEnabled(True)
         t = get_current_tokens()
 
@@ -2017,8 +2201,7 @@ class MainWindow(QMainWindow):
         if self._op_thread:
             self._op_thread.quit()
             self._op_thread.wait()
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         self.sync_fork_btn.setEnabled(True)
         t = get_current_tokens()
 
@@ -2166,8 +2349,7 @@ class MainWindow(QMainWindow):
         if self._op_thread:
             self._op_thread.quit()
             self._op_thread.wait()
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         self.publish_gh_btn.setEnabled(True)
         t = get_current_tokens()
         if commit_sha:
@@ -2249,8 +2431,7 @@ class MainWindow(QMainWindow):
             self._op_thread.quit()
             self._op_thread.wait()
 
-        self._is_operating = False
-        self.repo_progress_bar.setVisible(False)
+        self._end_operation()
         self._last_committed_sha = commit_hash
         t = get_current_tokens()
 
@@ -2276,11 +2457,18 @@ class MainWindow(QMainWindow):
             return
 
         record = self._get_current_record()
-        is_git = record.is_git_repo if record else git_client.is_git_repository(self._current_repo_path)
+        exists_dir, is_git, has_corrupt_git, _diag = self._resolve_repo_health(
+            self._current_repo_path, record
+        )
+        if not exists_dir or has_corrupt_git:
+            return
 
         if is_git:
-            remote_info = git_client.get_remote_info(self._current_repo_path)
-            owner, repo = remote_info.owner, remote_info.repository
+            try:
+                remote_info = git_client.get_remote_info(self._current_repo_path)
+                owner, repo = remote_info.owner, remote_info.repository
+            except (GitError, OSError):
+                owner, repo = "", ""
         else:
             remote_url = record.remote_url if record else ""
             ok, _, owner, repo = git_client.normalize_github_url(remote_url)
@@ -2815,24 +3003,28 @@ class MainWindow(QMainWindow):
 
         self.settings_tabs = QTabWidget(self)
 
-        # Tab 0: General
+        # Tab 0: General (Scrollable container housing General Preferences & Software Updates)
         gen_tab = QWidget(self)
-        gen_tab_layout = QVBoxLayout(gen_tab)
+        gen_scroll = QScrollArea(gen_tab)
+        gen_scroll.setWidgetResizable(True)
+        gen_container = QWidget(gen_tab)
+        gen_container.setObjectName("scrollContents")
+        gen_tab_layout = QVBoxLayout(gen_container)
         gen_tab_layout.setContentsMargins(14, 14, 14, 14)
         gen_tab_layout.setSpacing(12)
 
-        gen_group = QGroupBox("General Preferences", gen_tab)
+        gen_group = QGroupBox("General Preferences", gen_container)
         gen_layout = QVBoxLayout(gen_group)
         gen_layout.setSpacing(10)
 
-        self.chk_start_at_login = ToggleSwitch("Start GitHelper automatically on Windows login", gen_tab)
+        self.chk_start_at_login = ToggleSwitch("Start GitHelper automatically on Windows login", gen_container)
         self.chk_start_at_login.toggled.connect(self._on_autostart_toggled)
 
-        self.chk_start_minimized = ToggleSwitch("Start minimized to tray", gen_tab)
-        self.chk_show_notifications = ToggleSwitch("Desktop notifications for status and reminders", gen_tab)
-        self.chk_confirm_push = ToggleSwitch("Confirm before executing Commit & Push", gen_tab)
-        self.chk_warn_risky = ToggleSwitch("Warn before risky Git operations (secrets / files > 50 MB)", gen_tab)
-        self.chk_show_tray_dot = ToggleSwitch("Show colored status dot on tray icon", gen_tab)
+        self.chk_start_minimized = ToggleSwitch("Start minimized to tray", gen_container)
+        self.chk_show_notifications = ToggleSwitch("Desktop notifications for status and reminders", gen_container)
+        self.chk_confirm_push = ToggleSwitch("Confirm before executing Commit & Push", gen_container)
+        self.chk_warn_risky = ToggleSwitch("Warn before risky Git operations (secrets / files > 50 MB)", gen_container)
+        self.chk_show_tray_dot = ToggleSwitch("Show colored status dot on tray icon", gen_container)
 
         gen_layout.addWidget(self.chk_start_at_login)
         gen_layout.addWidget(self.chk_start_minimized)
@@ -2842,16 +3034,65 @@ class MainWindow(QMainWindow):
         gen_layout.addWidget(self.chk_show_tray_dot)
         gen_tab_layout.addWidget(gen_group)
 
-        self.autostart_note_label = QLabel("", gen_tab)
+        self.autostart_note_label = QLabel("", gen_container)
         self.autostart_note_label.setWordWrap(True)
         gen_tab_layout.addWidget(self.autostart_note_label)
 
-        save_gen_btn = QPushButton("Save General Settings", gen_tab)
+        # Software Updates Card
+        updates_group = QGroupBox("Software Updates", gen_container)
+        up_layout = QVBoxLayout(updates_group)
+        up_layout.setSpacing(10)
+
+        up_row = QHBoxLayout()
+        up_row.setSpacing(10)
+        self.update_version_label = QLabel(f"Current Version: v{APP_VERSION}", updates_group)
+        up_row.addWidget(self.update_version_label)
+
+        self.update_status_label = QLabel("✓ Up to date", updates_group)
+        up_row.addWidget(self.update_status_label, 1)
+
+        self.check_updates_btn = QPushButton("Check for Updates", updates_group)
+        self.check_updates_btn.setObjectName("secondaryButton")
+        self.check_updates_btn.clicked.connect(self._on_check_updates_clicked)
+        up_row.addWidget(self.check_updates_btn)
+
+        self.update_now_btn = QPushButton("Update Now", updates_group)
+        self.update_now_btn.setObjectName("primaryButton")
+        self.update_now_btn.setVisible(False)
+        self.update_now_btn.clicked.connect(self._on_update_now_clicked)
+        up_row.addWidget(self.update_now_btn)
+        up_layout.addLayout(up_row)
+
+        self.chk_notify_updates = ToggleSwitch("Notify when a new update is available", updates_group)
+        self.chk_notify_updates.toggled.connect(self._on_notify_updates_toggled)
+        up_layout.addWidget(self.chk_notify_updates)
+
+        self.chk_auto_update = ToggleSwitch(
+            "Auto-update silently in the background when available",
+            updates_group,
+        )
+        self.chk_auto_update.toggled.connect(self._on_auto_update_toggled)
+        up_layout.addWidget(self.chk_auto_update)
+
+        self.updates_note_label = QLabel(
+            "Updates verify SHA-256 checksums against SHA256SUMS.txt and defer automatically if a commit or push is active.",
+            updates_group,
+        )
+        self.updates_note_label.setWordWrap(True)
+        up_layout.addWidget(self.updates_note_label)
+
+        gen_tab_layout.addWidget(updates_group)
+
+        save_gen_btn = QPushButton("Save General Settings", gen_container)
         save_gen_btn.setObjectName("primaryButton")
         save_gen_btn.clicked.connect(self._save_general_settings)
         gen_tab_layout.addWidget(save_gen_btn)
         gen_tab_layout.addStretch()
 
+        gen_scroll.setWidget(gen_container)
+        gen_outer = QVBoxLayout(gen_tab)
+        gen_outer.setContentsMargins(0, 0, 0, 0)
+        gen_outer.addWidget(gen_scroll)
         self.settings_tabs.addTab(gen_tab, "General")
 
         # Tab 1: Appearance (5 themes with live preview swatches & instant switching)
@@ -2998,6 +3239,8 @@ class MainWindow(QMainWindow):
         self.git_missing_lbl.setStyleSheet(f"color: {t.text_primary};")
         self.welcome_title.setStyleSheet(f"color: {t.accent_text};")
         self.welcome_desc.setStyleSheet(f"color: {t.text_secondary}; line-height: 1.5;")
+        self.missing_folder_title.setStyleSheet(f"color: {t.warning};")
+        self.missing_folder_desc.setStyleSheet(f"color: {t.text_secondary}; line-height: 1.5;")
 
         self.repo_info_destination.setStyleSheet(f"color: {t.accent_text}; font-weight: bold; font-size: 13px;")
         self.repo_info_path.setStyleSheet(f"color: {t.text_secondary}; font-size: 12px;")
@@ -3017,6 +3260,13 @@ class MainWindow(QMainWindow):
 
         self.recuva_note_label.setStyleSheet(f"color: {t.text_muted}; font-size: 12px;")
         self.autostart_note_label.setStyleSheet(f"color: {t.text_muted}; font-size: 11px;")
+        self.update_version_label.setStyleSheet(f"color: {t.text_primary}; font-weight: 600;")
+        self.updates_note_label.setStyleSheet(f"color: {t.text_muted}; font-size: 11px;")
+        self.update_banner.setStyleSheet(
+            f"QFrame#updateBanner {{ background-color: {t.info_bg}; "
+            f"border: {t.border_width}px solid {t.border_focus}; border-radius: 6px; }}"
+        )
+        self.update_banner_label.setStyleSheet(f"color: {t.text_primary}; font-weight: 600;")
         self.theme_intro_label.setStyleSheet(f"color: {t.text_muted}; font-size: 12px;")
         self.gh_account_label.setStyleSheet(f"color: {t.text_primary}; font-size: 13px;")
         self.gh_method_label.setStyleSheet(f"color: {t.text_muted}; font-size: 12px;")
@@ -3037,7 +3287,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_recuva_status()
         self._refresh_github_status(force_refresh=False)
-        if self._current_repo_path and self._current_repo_path.exists():
+        if self._current_repo_path and git_client.is_git_repository(self._current_repo_path):
             self._update_fork_badge_ui(self._current_repo_path)
 
     def _sync_autostart_checkbox(self) -> None:
@@ -3078,6 +3328,99 @@ class MainWindow(QMainWindow):
         self.state_store.save_settings(self.settings)
         self._sync_autostart_checkbox()
 
+    def is_busy(self) -> bool:
+        """Return True while any Git operation thread or Commit & Push dialog is active."""
+        thread_running = self._op_thread is not None and self._op_thread.isRunning()
+        return bool(self._is_operating or self._active_modal_count > 0 or thread_running)
+
+    def _end_operation(self) -> None:
+        self._is_operating = False
+        self.repo_progress_bar.setVisible(False)
+        self.operation_finished.emit()
+
+    def _on_notify_updates_toggled(self, checked: bool) -> None:
+        if self._loading_ui:
+            return
+        self.settings.notify_on_updates = checked
+        self.state_store.save_settings(self.settings)
+        self.settings_updated.emit(self.settings)
+
+    def _on_auto_update_toggled(self, checked: bool) -> None:
+        if self._loading_ui:
+            return
+        self.settings.auto_update_enabled = checked
+        self.state_store.save_settings(self.settings)
+        self.settings_updated.emit(self.settings)
+
+    def _on_check_updates_clicked(self) -> None:
+        self.set_update_checking()
+        self.check_updates_requested.emit()
+
+    def _on_update_now_clicked(self) -> None:
+        if self._latest_release is not None:
+            self.open_update_dialog(self._latest_release)
+        else:
+            self.check_updates_requested.emit()
+
+    def _on_update_details_clicked(self) -> None:
+        if self._latest_release is not None:
+            self.open_update_dialog(self._latest_release)
+
+    def set_update_checking(self) -> None:
+        """Show non-blocking Checking status in Settings -> General."""
+        t = get_current_tokens()
+        self.check_updates_btn.setEnabled(False)
+        self.update_status_label.setText("Checking for updates...")
+        self.update_status_label.setStyleSheet(f"color: {t.accent_text};")
+
+    def set_update_status(
+        self,
+        release: ReleaseInfo | None,
+        is_available: bool,
+        status_text: str,
+        is_error: bool = False,
+        show_banner: bool = True,
+    ) -> None:
+        """Update Software Updates status badge and optional in-app banner."""
+        t = get_current_tokens()
+        self.check_updates_btn.setEnabled(True)
+        self._latest_release = release if is_available else None
+        self.update_now_btn.setVisible(is_available and release is not None)
+
+        if is_error:
+            self.update_status_label.setText(status_text)
+            self.update_status_label.setStyleSheet(f"color: {t.warning};")
+            self.update_banner.setVisible(False)
+            return
+
+        if is_available and release is not None:
+            self.update_status_label.setText(f"Update available: v{release.version}")
+            self.update_status_label.setStyleSheet(f"color: {t.accent_text}; font-weight: 600;")
+            if show_banner and release.version != self.settings.skipped_update_version:
+                self.update_banner_label.setText(
+                    f"⬇ GitHelper v{release.version} is available (current: v{APP_VERSION})"
+                )
+                self.update_banner.setVisible(True)
+            else:
+                self.update_banner.setVisible(False)
+        else:
+            self.update_status_label.setText(status_text or "✓ Up to date")
+            self.update_status_label.setStyleSheet(f"color: {t.success}; font-weight: 600;")
+            self.update_banner.setVisible(False)
+
+    def open_update_dialog(self, release: ReleaseInfo) -> None:
+        """Open UpdateAvailableDialog modal and wire Skip / Verified Apply signals."""
+        dlg = UpdateAvailableDialog(release=release, parent=self)
+        dlg.skip_version_requested.connect(self._on_skip_update_version)
+        dlg.apply_verified_update_requested.connect(self.apply_verified_update_requested.emit)
+        dlg.exec()
+
+    def _on_skip_update_version(self, version: str) -> None:
+        self.settings.skipped_update_version = version
+        self.state_store.save_settings(self.settings)
+        self.update_banner.setVisible(False)
+        self.settings_updated.emit(self.settings)
+
     def _save_general_settings(self) -> None:
         self.settings.start_at_login = self.chk_start_at_login.isChecked()
         self.settings.start_minimized = self.chk_start_minimized.isChecked()
@@ -3085,6 +3428,8 @@ class MainWindow(QMainWindow):
         self.settings.confirm_commit_push = self.chk_confirm_push.isChecked()
         self.settings.warn_risky_operations = self.chk_warn_risky.isChecked()
         self.settings.show_tray_status_dot = self.chk_show_tray_dot.isChecked()
+        self.settings.notify_on_updates = self.chk_notify_updates.isChecked()
+        self.settings.auto_update_enabled = self.chk_auto_update.isChecked()
 
         self.state_store.save_settings(self.settings)
         self.settings_updated.emit(self.settings)
@@ -3205,6 +3550,8 @@ class MainWindow(QMainWindow):
         self.chk_confirm_push.setChecked(self.settings.confirm_commit_push)
         self.chk_warn_risky.setChecked(self.settings.warn_risky_operations)
         self.chk_show_tray_dot.setChecked(self.settings.show_tray_status_dot)
+        self.chk_notify_updates.setChecked(self.settings.notify_on_updates)
+        self.chk_auto_update.setChecked(self.settings.auto_update_enabled)
 
         # Sync Appearance theme radio selection
         resolved_mode = (

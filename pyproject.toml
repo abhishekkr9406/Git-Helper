@@ -1,6 +1,6 @@
 [project]
 name = "githelper"
-version = "1.0.0"
+version = "1.1.1"
 description = "A lightweight desktop companion that protects developers from losing uncommitted work."
 readme = "README.md"
 license = {text = "LGPL-3.0-or-later"}

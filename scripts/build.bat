@@ -2,16 +2,28 @@
 setlocal enabledelayedexpansion
 REM GitHelper Production Packaging Build Script (Windows)
 
-set "APP_VERSION=1.0.0"
 if exist ".venv\Scripts\python.exe" (
     set "PY_EXE=.venv\Scripts\python.exe"
 ) else (
     set "PY_EXE=python"
 )
 
+"%PY_EXE%" -c "import sys; sys.path.insert(0, 'src'); from githelper import __version__; print(__version__)" > "%TEMP%\gh_ver.txt"
+set /p APP_VERSION=<"%TEMP%\gh_ver.txt"
+del /q "%TEMP%\gh_ver.txt" >nul 2>&1
+if not defined APP_VERSION (
+    echo [ERROR] Could not resolve GitHelper version from src\githelper\__init__.py.
+    exit /b 1
+)
+
 echo ===================================================
 echo Building GitHelper v%APP_VERSION% (Windows)
 echo ===================================================
+
+if exist "dist\GitHelper" rmdir /s /q "dist\GitHelper" >nul 2>&1
+if exist "dist\installer\GitHelper-Setup-v*.exe" del /q "dist\installer\GitHelper-Setup-v*.exe" >nul 2>&1
+if exist "dist\GitHelper-Portable-v*-win64.zip" del /q "dist\GitHelper-Portable-v*-win64.zip" >nul 2>&1
+if exist "dist\SHA256SUMS.txt" del /q "dist\SHA256SUMS.txt" >nul 2>&1
 
 "%PY_EXE%" -m PyInstaller --clean --noconfirm GitHelper.spec
 if errorlevel 1 (

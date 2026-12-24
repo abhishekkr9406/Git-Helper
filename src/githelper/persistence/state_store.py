@@ -360,6 +360,15 @@ class StateStore:
             with suppress(ValueError):
                 settings.theme_mode = ThemeMode(rows["theme_mode"])
 
+        if "notify_on_updates" in rows:
+            settings.notify_on_updates = rows["notify_on_updates"] == "1"
+        if "auto_update_enabled" in rows:
+            settings.auto_update_enabled = rows["auto_update_enabled"] == "1"
+        if "skipped_update_version" in rows:
+            settings.skipped_update_version = rows["skipped_update_version"]
+        if "pending_update_version" in rows:
+            settings.pending_update_version = rows["pending_update_version"]
+
         if "monitoring_paused" in rows:
             settings.monitoring_paused = rows["monitoring_paused"] == "1"
 
@@ -396,6 +405,10 @@ class StateStore:
             ("snapshot_storage_path", settings.snapshot_storage_path),
             ("recuva_exe_path", settings.recuva_exe_path),
             ("theme_mode", settings.theme_mode.value),
+            ("notify_on_updates", "1" if settings.notify_on_updates else "0"),
+            ("auto_update_enabled", "1" if settings.auto_update_enabled else "0"),
+            ("skipped_update_version", settings.skipped_update_version),
+            ("pending_update_version", settings.pending_update_version),
             ("monitoring_paused", "1" if settings.monitoring_paused else "0"),
         ]
 

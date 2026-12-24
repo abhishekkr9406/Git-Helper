@@ -99,6 +99,7 @@ class GitHelperTrayIcon(QSystemTrayIcon):
     trigger_commit_requested = Signal(object)   # (repo_path: Path)
     push_requested = Signal(object)             # (repo_path: Path)
     check_recovery_requested = Signal()
+    update_available_clicked = Signal()
     pause_toggled = Signal(bool)
     exit_requested = Signal()
 
@@ -109,10 +110,13 @@ class GitHelperTrayIcon(QSystemTrayIcon):
         self._repositories: list[RepositoryRecord] = []
         self._is_paused = False
         self._show_dot = True
+        self._available_update_version: str | None = None
+        self._toast_is_update = False
 
         self._menu = QMenu(parent)
         self.setContextMenu(self._menu)
         self.activated.connect(self._handle_activation)
+        self.messageClicked.connect(self._on_message_clicked)
 
         self.update_tray_state()
 
@@ -124,7 +128,24 @@ class GitHelperTrayIcon(QSystemTrayIcon):
         msecs: int = 5000,
     ) -> None:
         """Display a native desktop notification banner in Windows Action Center."""
+        self._toast_is_update = False
         self.showMessage(title, message, icon, msecs)
+
+    def show_update_notification(self, version: str) -> None:
+        """Show clickable notification prompting user about an available update."""
+        clean_ver = version.lstrip("vV")
+        self._toast_is_update = True
+        self.showMessage(
+            "GitHelper Update Available",
+            f"GitHelper v{clean_ver} is available — click to update",
+            QSystemTrayIcon.MessageIcon.Information,
+            7000,
+        )
+
+    def set_available_update(self, version: str | None) -> None:
+        """Expose an Update Available shortcut in the tray menu when a newer release exists."""
+        self._available_update_version = version.lstrip("vV") if version else None
+        self.update_tray_state()
 
     def set_repositories(self, repos: list[RepositoryRecord]) -> None:
         """Update the displayed list of repositories and rebuild the menu."""
@@ -228,6 +249,10 @@ class GitHelperTrayIcon(QSystemTrayIcon):
         header_act = self._menu.addAction(f"GitHelper: ● {status_label}")
         header_act.setEnabled(False)
 
+        if self._available_update_version:
+            upd_act = self._menu.addAction(f"⬇ Update Available (v{self._available_update_version})...")
+            upd_act.triggered.connect(self.update_available_clicked.emit)
+
         self._menu.addSeparator()
 
         # 2. Main Action: Open GitHelper
@@ -288,4 +313,12 @@ class GitHelperTrayIcon(QSystemTrayIcon):
     def _handle_activation(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         """Handle user clicking tray icon (left-click opens GitHelper)."""
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.open_main_requested.emit()
+
+    def _on_message_clicked(self) -> None:
+        """Open Update dialog when clicking an update toast, or MainWindow otherwise."""
+        if self._toast_is_update:
+            self._toast_is_update = False
+            self.update_available_clicked.emit()
+        else:
             self.open_main_requested.emit()

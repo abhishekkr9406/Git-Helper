@@ -48,12 +48,12 @@ GitHelper runs quietly in your Windows System Tray, tracks when meaningful code 
 Visit the **[Latest GitHub Release](https://github.com/abhishekkr9406/Git-Helper/releases/latest)** page and choose either option:
 
 ### Option A: Windows Installer (Recommended)
-1. Download **`GitHelper-Setup-v1.0.0.exe`**.
-2. Double-click to install (installs per-user cleanly—no admin rights required unless you choose system-wide installation).
+1. Download **`GitHelper-Setup-v1.1.1.exe`**.
+2. Double-click to install (installs per-user cleanly—no admin rights required unless you choose system-wide installation, and upgrades existing versions smoothly in place with zero duplicate shortcuts).
 3. Optionally enable **Create a desktop shortcut** and **Start GitHelper automatically when Windows starts**.
 
 ### Option B: Portable ZIP (No Install Required)
-1. Download **`GitHelper-Portable-v1.0.0-win64.zip`**.
+1. Download **`GitHelper-Portable-v1.1.1-win64.zip`**.
 2. Extract it to any folder (e.g., `C:\Tools\GitHelper`).
 3. Double-click **`GitHelper.exe`** to launch directly.
 
@@ -61,7 +61,7 @@ Visit the **[Latest GitHub Release](https://github.com/abhishekkr9406/Git-Helper
 - **Git for Windows** must be installed (`git` on `PATH`): [git-scm.com/download/win](https://git-scm.com/download/win). If Git is missing on a fresh PC, GitHelper displays a friendly banner with a direct download button.
 - Verify your download integrity against **`SHA256SUMS.txt`** from the release page:
   ```powershell
-  Get-FileHash GitHelper-Setup-v1.0.0.exe -Algorithm SHA256
+  Get-FileHash GitHelper-Setup-v1.1.1.exe -Algorithm SHA256
   ```
 
 ---
@@ -71,7 +71,7 @@ Visit the **[Latest GitHub Release](https://github.com/abhishekkr9406/Git-Helper
 1. **Launch GitHelper** from the Start Menu or Desktop shortcut.
 2. **Connect GitHub:** Click the circular **Account icon** at the top-right → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page (`repo,workflow,read:user`) and shows a step-by-step **Visual Guide** inside the dialog—click **Generate token**, copy it, click **Paste** in GitHelper, and click **Connect** (Classic `repo`-only tokens and Fine-Grained `Contents: Read and write` tokens are also supported).
 3. **Add a Project Folder:** Click **+ Add Folder** and pick any local folder or Git repository.
-4. **Select Files & Save:** Review checked items in **Files to Save**, enter a short message (plus optional tag like `v1.0.0`), and click **Commit & Push**.
+4. **Select Files & Save:** Review checked items in **Files to Save**, enter a short message (plus optional tag like `v1.1.1`), and click **Commit & Push**.
 
 ---
 
@@ -108,7 +108,7 @@ Switch to **Versions / History** to inspect recent commits (`SHA`, message, date
 - **Optional Passwordless Browser Login (OAuth Device Flow):** Maintainers packaging custom builds can set `GITHUB_OAUTH_CLIENT_ID` in `src/githelper/common/oauth_config.py` using any public GitHub OAuth App Client ID (Device Flow requires **no** client secret). When configured, users get a 1-click **Sign in with GitHub in Browser** flow using a short verification code; when empty, the Guided Token Wizard is shown cleanly with zero extra clutter.
 
 ### 6. Settings, System Tray & Accessibility Themes
-- **General:** Windows auto-startup (`HKCU\...\Run` registering `"<path>\GitHelper.exe" --autostart`), start minimized to tray (`--autostart` / `--minimized`), desktop notifications, pre-push confirmation, safety warnings, and tray status dot.
+- **General:** Windows auto-startup (`HKCU\...\Run` registering `"<path>\GitHelper.exe" --autostart`), start minimized to tray (`--autostart` / `--minimized`), desktop notifications, pre-push confirmation, safety warnings, tray status dot, and built-in **Software Updates** (startup + 6-hour checks, optional **Notify when available**, optional **Auto-update silently in background**, and mandatory SHA-256 verification before applying updates in place).
 - **Appearance:** Instant live switching across **Dark**, **Light**, **Midnight**, **High Contrast Dark** (WCAG AAA pure `#000000`/`#FFFFFF` with `2px` borders and gold/cyan accents), and **High Contrast Light** (WCAG AAA `#FFFFFF`/`#000000` with `2px` borders).
 - **Account:** Global GitHub status isolated per-account (switching repos never alters or disconnects your account, and clicking **Disconnect** stays disconnected until you reconnect).
 
@@ -153,7 +153,7 @@ ruff check .
 mypy --strict src
 pytest -v
 
-# Build GitHelper.exe, GitHelper-Setup-v1.0.0.exe, Portable ZIP & SHA256SUMS.txt
+# Build GitHelper.exe, GitHelper-Setup-v1.1.1.exe, Portable ZIP & SHA256SUMS.txt
 scripts\build.bat
 ```
 

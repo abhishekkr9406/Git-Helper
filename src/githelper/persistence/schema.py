@@ -1,19 +1,17 @@
-"""Database schema definition and migration logic.
+"""Database schema definition and idempotent forward migration logic.
 
 Defines the on-disk representation of persisted records (Doc 05 §4.8).
-Separate from domain models to allow independent evolution (e.g., schema versioning)
-without forcing changes on the domain layer.
+Every schema migration checks `PRAGMA table_info` before issuing `ALTER TABLE`
+so upgrades across earlier releases preserve all data without errors.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
-
-if TYPE_CHECKING:
-    import sqlite3
+import sqlite3
+from typing import Final
 
 # Current schema version. Increment this when making schema changes that require migration.
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 
 # ---------------------------------------------------------------------------
@@ -93,12 +91,12 @@ CREATE TABLE IF NOT EXISTS schema_version (
 """
 
 # ---------------------------------------------------------------------------
-# Initialization
+# Initialization & Idempotent Forward Migrations
 # ---------------------------------------------------------------------------
 
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
-    """Initialize the database schema if it does not exist, and run migrations."""
+    """Initialize database schema idempotently and run forward migrations safely."""
     conn.execute("PRAGMA foreign_keys = ON;")
 
     with conn:
@@ -110,7 +108,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.execute(_TABLE_CUSTOM_TRIGGERS)
         conn.execute(_TABLE_SCHEMA_VERSION)
 
-        _ensure_repository_columns(conn)
+        _ensure_all_expected_columns(conn)
 
         cursor = conn.execute("SELECT version FROM schema_version LIMIT 1")
         row = cursor.fetchone()
@@ -118,30 +116,61 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         if row is None:
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
         else:
-            current_version = row[0]
+            current_version = int(row[0])
             if current_version < SCHEMA_VERSION:
                 _run_migrations(conn, current_version)
 
 
-def _ensure_repository_columns(conn: sqlite3.Connection) -> None:
-    """Ensure newly added columns exist in repositories table."""
-    cursor = conn.execute("PRAGMA table_info(repositories)")
-    existing_cols = {col["name"] if isinstance(col, dict) else col[1] for col in cursor.fetchall()}
+def _get_existing_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Return existing column names for a SQLite table using PRAGMA table_info."""
+    cursor = conn.execute(f"PRAGMA table_info({table_name})")
+    cols: set[str] = set()
+    for col in cursor.fetchall():
+        if isinstance(col, (sqlite3.Row, dict)):
+            cols.add(str(col["name"]))
+        else:
+            cols.add(str(col[1]))
+    return cols
 
-    if "is_git_repo" not in existing_cols:
-        conn.execute("ALTER TABLE repositories ADD COLUMN is_git_repo INTEGER NOT NULL DEFAULT 1")
-    if "remote_url" not in existing_cols:
-        conn.execute("ALTER TABLE repositories ADD COLUMN remote_url TEXT DEFAULT ''")
-    if "workspace_id" not in existing_cols:
-        conn.execute("ALTER TABLE repositories ADD COLUMN workspace_id TEXT DEFAULT ''")
+
+def _add_column_if_missing(
+    conn: sqlite3.Connection,
+    table_name: str,
+    existing_cols: set[str],
+    col_name: str,
+    col_definition: str,
+) -> None:
+    """Safely add a column only when absent in PRAGMA table_info."""
+    if col_name not in existing_cols:
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_definition}")
+        existing_cols.add(col_name)
+
+
+def _ensure_all_expected_columns(conn: sqlite3.Connection) -> None:
+    """Verify and add any missing columns across tables without touching user rows."""
+    repo_cols = _get_existing_columns(conn, "repositories")
+    _add_column_if_missing(conn, "repositories", repo_cols, "is_git_repo", "INTEGER NOT NULL DEFAULT 1")
+    _add_column_if_missing(conn, "repositories", repo_cols, "remote_url", "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "repositories", repo_cols, "workspace_id", "TEXT DEFAULT ''")
+
+    trig_cols = _get_existing_columns(conn, "custom_triggers")
+    _add_column_if_missing(conn, "custom_triggers", trig_cols, "threshold_value", "INTEGER NOT NULL DEFAULT 30")
+    _add_column_if_missing(conn, "custom_triggers", trig_cols, "time_of_day", "TEXT NOT NULL DEFAULT '18:00'")
+    _add_column_if_missing(conn, "custom_triggers", trig_cols, "message", "TEXT NOT NULL DEFAULT ''")
+    _add_column_if_missing(conn, "custom_triggers", trig_cols, "enabled", "INTEGER NOT NULL DEFAULT 1")
+    _add_column_if_missing(conn, "custom_triggers", trig_cols, "last_triggered_at", "TIMESTAMP")
+
+    snap_cols = _get_existing_columns(conn, "snapshot_metadata")
+    _add_column_if_missing(conn, "snapshot_metadata", snap_cols, "clean_shutdown", "INTEGER NOT NULL DEFAULT 0")
 
 
 def _run_migrations(conn: sqlite3.Connection, current_version: int) -> None:
-    """Run schema migrations from current_version to SCHEMA_VERSION."""
+    """Run idempotent schema migrations from `current_version` to `SCHEMA_VERSION`."""
     if current_version < 2:
-        _ensure_repository_columns(conn)
+        _ensure_all_expected_columns(conn)
     if current_version < 3:
         conn.execute(_TABLE_CUSTOM_TRIGGERS)
+    if current_version < 4:
+        _ensure_all_expected_columns(conn)
 
-    with conn:
-        conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+    conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))

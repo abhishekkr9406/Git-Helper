@@ -436,5 +436,11 @@ class AppSettings:
     # Appearance
     theme_mode: ThemeMode = ThemeMode.DARK
 
+    # Software Updates
+    notify_on_updates: bool = True
+    auto_update_enabled: bool = False
+    skipped_update_version: str = ""
+    pending_update_version: str = ""
+
     # Runtime state (not user-configured, but persisted)
     monitoring_paused: bool = False

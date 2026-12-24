@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 1.0.0)"
+        description: "Release version (leave blank to read pyproject.toml, e.g. 1.1.1)"
         required: false
-        default: "1.0.0"
+        default: ""
 
 permissions:
   contents: write
@@ -58,7 +58,9 @@ jobs:
             $ver = "${{ github.ref_name }}".TrimStart("v")
           } else {
             $ver = "${{ inputs.version }}"
-            if (-not $ver) { $ver = "1.0.0" }
+            if (-not $ver) {
+              $ver = (python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+            }
           }
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 

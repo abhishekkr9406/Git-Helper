@@ -201,7 +201,14 @@ def _run_git(
     check_repo: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command in the given repository path."""
-    if check_repo and args and args[0] not in ("init", "clone") and not is_git_repository(repo_path):
+    try:
+        exists_dir = repo_path.is_dir()
+    except OSError as exc:
+        raise GitRepositoryError(f"Cannot access folder {repo_path}: {exc}") from exc
+
+    if check_repo and args and args[0] not in ("init", "clone") and (
+        not exists_dir or not is_git_repository(repo_path)
+    ):
         raise GitRepositoryError(f"Not a git repository: {repo_path}")
 
     git_exe = _get_git_path()
@@ -373,23 +380,63 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
 
 
 def is_git_repository(path: Path) -> bool:
-    """Check if the given path is a valid git repository root."""
-    if not path.is_dir():
-        return False
-
+    """Check if the given path is a valid git repository root without raising OS/Git errors."""
     try:
+        if not path.is_dir():
+            return False
+
         result = _run_git(
             repo_path=path,
             args=["rev-parse", "--show-toplevel"],
             check_repo=False,
         )
-        if result.returncode != 0:
+        if result.returncode != 0 or not result.stdout.strip():
             return False
 
         top_level = Path(result.stdout.strip()).resolve()
         return top_level == path.resolve()
-    except GitError:
+    except (GitError, OSError, ValueError):
         return False
+
+
+def diagnose_repository_directory(repo_path: Path) -> tuple[bool, bool, bool, str]:
+    """Safely inspect folder existence, Git validity, and `.git` corruption state.
+
+    Returns `(exists_on_disk, is_valid_git, has_corrupt_git, status_message)` without raising.
+    """
+    try:
+        if not repo_path.exists() or not repo_path.is_dir():
+            return (
+                False,
+                False,
+                False,
+                "Folder not found on disk — it may have been moved or deleted.",
+            )
+    except OSError as exc:
+        return False, False, False, redact_secrets(f"Folder is inaccessible: {exc}")
+
+    try:
+        has_git_entry = (repo_path / ".git").exists()
+    except OSError as exc:
+        return True, False, True, redact_secrets(f"Folder .git entry cannot be read: {exc}")
+
+    if is_git_repository(repo_path):
+        return True, True, False, ""
+
+    if has_git_entry:
+        return (
+            True,
+            False,
+            True,
+            "The .git directory appears corrupted or unreadable. Initialize/repair Git or remove from list.",
+        )
+
+    return (
+        True,
+        False,
+        False,
+        "Not a Git repository yet — initialize Git or Publish to GitHub.",
+    )
 
 
 def get_status(repo_path: Path) -> ChangeStateSummary:

@@ -511,7 +511,7 @@ class CommitPushDialog(QDialog):
         tag_row = QHBoxLayout()
         tag_row.addWidget(QLabel("Optional Version Tag:", self))
         self.tag_input = QLineEdit(self)
-        self.tag_input.setPlaceholderText("e.g. v1.0.0 or backup-2026-12-22 (optional)")
+        self.tag_input.setPlaceholderText("e.g. v1.1.1 or backup-2026-12-22 (optional)")
         if self._initial_tag:
             self.tag_input.setText(self._initial_tag)
         tag_row.addWidget(self.tag_input, 1)
