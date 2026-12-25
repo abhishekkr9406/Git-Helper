@@ -4,19 +4,16 @@
   <p><strong>Safe, local-first Windows desktop companion for saving your projects to GitHub — zero terminal required.</strong></p>
 
   <p>
-    <a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest"><img src="https://img.shields.io/github/v/release/abhishekkr9406/Git-Helper?label=Latest%20Release&color=0088ff&style=for-the-badge" alt="Latest Release" /></a>
+    <a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest"><img src="https://img.shields.io/badge/Download%20Latest%20Release-v1.1.2-0088ff?style=for-the-badge&logo=windows" alt="Download Latest Release (v1.1.2)" /></a>
     <a href="https://github.com/abhishekkr9406/Git-Helper/releases"><img src="https://img.shields.io/github/downloads/abhishekkr9406/Git-Helper/total?color=2ea44f&style=for-the-badge" alt="Total Downloads" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-1e293b?style=for-the-badge&logo=windows" alt="Windows 10 / 11 x64" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0--or--later-22c55e?style=for-the-badge" alt="License LGPL-3.0-or-later" /></a>
     <a href="https://abhishekkr9406.github.io/Git-Helper/"><img src="https://img.shields.io/badge/Downloads-All%20Versions%20Portal-6366f1?style=for-the-badge&logo=githubpages&logoColor=white" alt="All Versions Download Portal" /></a>
   </p>
 
-  <h3>
-    <a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Setup-v1.1.2.exe">⬇️ Download Installer (v1.1.2)</a> &nbsp;·&nbsp;
-    <a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper.exe">Standalone .exe</a> &nbsp;·&nbsp;
-    <a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Portable-v1.1.2-win64.zip">Portable .zip</a> &nbsp;·&nbsp;
-    <a href="https://abhishekkr9406.github.io/Git-Helper/">All Versions Download Page</a>
-  </h3>
+  <p>
+    <strong><a href="https://github.com/abhishekkr9406/Git-Helper/releases/latest">⬇️ Download GitHelper (Latest Version)</a></strong>
+  </p>
 </div>
 
 ---
@@ -54,27 +51,22 @@ GitHelper runs quietly in your Windows System Tray, monitors when modified files
 
 ## Download & Installation (For Everyone)
 
-Choose any option from the **[Latest GitHub Release (v1.1.2)](https://github.com/abhishekkr9406/Git-Helper/releases/latest)** or browse every historical build on the **[All Versions Download Portal](https://abhishekkr9406.github.io/Git-Helper/)**:
+👉 **[Download GitHelper (Latest Version)](https://github.com/abhishekkr9406/Git-Helper/releases/latest)**
 
-### Option A: Windows Installer (Recommended)
-1. Download **[`GitHelper-Setup-v1.1.2.exe`](https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Setup-v1.1.2.exe)**.
-2. Run the setup wizard. It installs cleanly per-user (no administrator password required unless you choose system-wide installation) and upgrades existing versions in place with zero duplicate Start Menu or Desktop shortcuts.
+1. Open the latest release page (`v1.1.2`) via the link above and download the Windows release package.
+2. Run setup to install cleanly per-user (no administrator password required unless you choose system-wide installation).
 3. Choose optional tasks: **Create a desktop shortcut** and **Start GitHelper automatically when Windows starts**.
-
-### Option B: Standalone Executable or Portable ZIP
-- **Standalone EXE:** Download **[`GitHelper.exe`](https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper.exe)** directly and run it anywhere.
-- **Portable ZIP:** Download **[`GitHelper-Portable-v1.1.2-win64.zip`](https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Portable-v1.1.2-win64.zip)**, extract to any folder (e.g., `C:\Tools\GitHelper`), and launch `GitHelper.exe`.
 
 ### Prerequisite & SHA-256 Checksum Verification
 - **Git for Windows** (`git` on `PATH`) is required: [git-scm.com/download/win](https://git-scm.com/download/win). If missing, GitHelper displays a setup banner with a direct download link.
 - Verify your download against **`SHA256SUMS.txt`** from the release assets in PowerShell:
   ```powershell
-  Get-FileHash .\GitHelper-Setup-v1.1.2.exe -Algorithm SHA256
+  Get-FileHash .\<downloaded-file> -Algorithm SHA256
   # Compare output against SHA256SUMS.txt
   ```
 
-### Upgrading from `v1.0.0`, `v1.1.0`, or `v1.1.1` to `v1.1.2`
-- Run `GitHelper-Setup-v1.1.2.exe` directly over your existing installation (or click **Update Now** inside `v1.1.1+`).
+### Upgrading from Older Releases to `v1.1.2`
+- Run the **`v1.1.2`** release installer directly over your existing `v1.0.0`, `v1.1.0`, or `v1.1.1` installation (or click **Update Now** inside the app).
 - The installer uses a permanent application ID and sends a clean `--quit` signal to any running tray instance so there are **no file-lock prompts**, **no duplicate Start Menu/Desktop shortcuts**, and **zero loss** of your tracked repositories, custom triggers, recovery snapshots, theme choices, or GitHub credentials.
 
 ### Windows SmartScreen Note
@@ -84,7 +76,7 @@ Because GitHelper is an independent open-source release without a commercial EV 
 
 ## Quick Start (2-Minute Guide)
 
-1. **Launch GitHelper** from the Start Menu, Desktop shortcut, or portable folder.
+1. **Launch GitHelper** from the Start Menu or Desktop shortcut.
 2. **Connect GitHub:** Click the standalone circular **Account badge** in the top-right corner → **Connect GitHub**. GitHelper opens GitHub's pre-filled token page and displays the 2x HD **Visual Guide** (plus **View Full-Size Guide** zoom preview). Generate your token, click **Paste**, and click **Connect**.
 3. **Add a Project Folder:** Click **+ Add Folder** and pick any local folder or existing Git repository.
 4. **Select Files & Push:** Review checked files in **Files to Save**, type a short commit message (plus an optional version tag such as `v1.1.2`), and click **Commit & Push**.
@@ -119,7 +111,7 @@ Open **Versions / History** inside **Repositories** to review recent commits (sh
 Inside **Settings → General → Software Updates**:
 - Checks GitHub Releases asynchronously on startup and every 6 hours (or on demand via **Check for Updates**).
 - Presents release notes with **Update Now**, **Remind Me Later**, and **Skip This Version**, or updates silently in the background when **Auto-update silently in the background** is enabled.
-- Defers automatic restarts cleanly (`is_busy()`) while commits/pushes are running and strictly verifies `SHA256SUMS.txt` before applying installer or standalone EXE updates.
+- Defers automatic restarts cleanly (`is_busy()`) while commits/pushes are running and strictly verifies `SHA256SUMS.txt` before applying updates in place.
 
 ### 5. Smart Reminders, Quiet Hours & Custom Triggers
 - **Aligned Sensitivity Slider:** Smoothly adjust **Relaxed**, **Balanced**, and **Frequent** (or intermediate) thresholds with live line-count and time feedback.
@@ -189,7 +181,7 @@ ruff check .
 mypy --strict src
 pytest -v
 
-# Build GitHelper.exe, GitHelper-Setup-v1.1.2.exe, Portable ZIP & SHA256SUMS.txt
+# Build GitHelper v1.1.2 release artifacts and SHA256SUMS.txt
 scripts\build.bat
 ```
 

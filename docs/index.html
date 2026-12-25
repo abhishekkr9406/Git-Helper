@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark light" />
-  <meta name="description" content="GitHelper for Windows — Download the latest installer, standalone EXE, portable ZIP, SHA-256 checksums, and all historical releases." />
+  <meta name="description" content="GitHelper for Windows — Download the latest v1.1.2 release, view screenshots, verify SHA-256 checksums, and browse all releases." />
   <title>GitHelper — Downloads &amp; All Releases</title>
   <style>
     :root {
@@ -478,10 +478,7 @@
             Safe, local-first tray companion to select changed files, update from remote, manage forks, and push cleanly to GitHub without touching a terminal.
           </p>
           <div class="cta-row">
-            <a id="ctaInstaller" class="btn btn-primary" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Setup-v1.1.2.exe">Download Installer (.exe)</a>
-            <a id="ctaStandalone" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper.exe">Standalone GitHelper.exe</a>
-            <a id="ctaPortable" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Portable-v1.1.2-win64.zip">Portable .zip</a>
-            <a id="ctaChecksums" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a id="ctaLatest" class="btn btn-primary" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest">Download GitHelper (Latest Version)</a>
           </div>
           <p class="muted" id="heroMeta">
             Loading live release metadata from GitHub Releases…
@@ -745,31 +742,22 @@
         const findAsset = function (fn) { return assets.find(fn); };
 
         const installer = findAsset(function (a) { return /githelper-setup-.*\.exe$/i.test(a.name || ""); });
-        const standalone = findAsset(function (a) { return /^githelper\.exe$/i.test(a.name || ""); });
-        const portable = findAsset(function (a) { return /githelper-portable-.*\.zip$/i.test(a.name || ""); });
-        const checksums = findAsset(function (a) { return /^sha256sums\.txt$/i.test(a.name || ""); });
 
         const badge = document.getElementById("heroBadge");
         const dateEl = document.getElementById("heroDate");
         const notesTitle = document.getElementById("heroNotesTitle");
         const notesEl = document.getElementById("heroNotes");
         const metaEl = document.getElementById("heroMeta");
+        const ctaLatest = document.getElementById("ctaLatest");
 
         if (badge) badge.textContent = "Latest: " + tag;
         if (dateEl) dateEl.textContent = "Released " + formatDate(latest.published_at) + " · Win10/11 x64";
         if (notesTitle) notesTitle.textContent = "Release Notes (" + tag + ")";
         if (notesEl && latest.body) notesEl.textContent = latest.body;
-
-        const wireLink = function (id, asset) {
-          const el = document.getElementById(id);
-          if (!el || !asset) return;
-          const url = safeGitHubUrl(asset.browser_download_url);
-          if (url) el.href = url;
-        };
-        wireLink("ctaInstaller", installer);
-        wireLink("ctaStandalone", standalone);
-        wireLink("ctaPortable", portable);
-        wireLink("ctaChecksums", checksums);
+        if (ctaLatest) {
+          ctaLatest.href = "https://github.com/abhishekkr9406/Git-Helper/releases/latest";
+          ctaLatest.textContent = "Download GitHelper (Latest Version · " + tag + ")";
+        }
 
         if (metaEl) {
           const total = assets.reduce(function (sum, a) {
@@ -777,8 +765,8 @@
           }, 0);
           const instSize = installer ? formatBytes(installer.size) : "—";
           metaEl.textContent = live
-            ? "Synced live from GitHub Releases · Installer size: " + instSize + " · Release downloads: " + total.toLocaleString()
-            : "Showing offline release catalog · Click Download or visit GitHub Releases for latest checksums.";
+            ? "Synced live from GitHub Releases · Package size: " + instSize + " · Release downloads: " + total.toLocaleString()
+            : "Showing offline release catalog · Click Download GitHelper (Latest Version) above or browse releases below.";
         }
       }
 
