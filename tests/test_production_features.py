@@ -1492,23 +1492,23 @@ def test_github_device_flow_state_machine_and_dialog(tmp_path: Path, monkeypatch
     apply_theme(app, ThemeMode.DARK)
 
 
-def test_version_is_1_1_1_across_app_and_packaging(tmp_path: Path) -> None:
-    """App, QApplication, pyproject.toml, Inno Setup, and build script agree cleanly on 1.1.1."""
+def test_version_is_1_1_2_across_app_and_packaging(tmp_path: Path) -> None:
+    """App, QApplication, pyproject.toml, Inno Setup, and build script agree cleanly on 1.1.2."""
     import tomllib
 
     import githelper
     from githelper.common.constants import APP_VERSION
 
     repo_root = Path(__file__).resolve().parent.parent
-    assert githelper.__version__ == "1.1.1"
-    assert APP_VERSION == "1.1.1"
+    assert githelper.__version__ == "1.1.2"
+    assert APP_VERSION == "1.1.2"
 
     with open(repo_root / "pyproject.toml", "rb") as f:
         pyproject_ver = tomllib.load(f)["project"]["version"]
-    assert pyproject_ver == "1.1.1"
+    assert pyproject_ver == "1.1.2"
 
     iss_text = (repo_root / "installer" / "GitHelper.iss").read_text(encoding="utf-8")
-    assert '#define AppVersion "1.1.1"' in iss_text
+    assert '#define AppVersion "1.1.2"' in iss_text
     assert "AppId={{8D7B2B1C-5E49-4F0A-91D4-4F92C51B2E01}" in iss_text
     assert "UsePreviousAppDir=yes" in iss_text
     assert "UsePreviousGroup=yes" in iss_text
@@ -1517,15 +1517,16 @@ def test_version_is_1_1_1_across_app_and_packaging(tmp_path: Path) -> None:
     assert "CloseApplications=force" in iss_text
     assert "RestartApplications=yes" in iss_text
 
-    # No hardcoded stale version strings in app source, build script, or release workflow
+    # No hardcoded stale version strings in app source or build script
     for py_file in (repo_root / "src" / "githelper").rglob("*.py"):
         content = py_file.read_text(encoding="utf-8")
         assert "1.0.0" not in content, f"Stale 1.0.0 in {py_file}"
         assert "1.1.0" not in content, f"Stale 1.1.0 in {py_file}"
+        assert "1.1.1" not in content, f"Stale 1.1.1 in {py_file}"
     build_bat = (repo_root / "scripts" / "build.bat").read_text(encoding="utf-8")
-    assert "1.0.0" not in build_bat and "1.1.0" not in build_bat
+    assert "1.0.0" not in build_bat and "1.1.0" not in build_bat and "1.1.1" not in build_bat
 
-    # Orchestrator sets QApplication.applicationVersion() to 1.1.1
+    # Orchestrator sets QApplication.applicationVersion() to 1.1.2
     app = QApplication.instance() or QApplication([])
     assert isinstance(app, QApplication)
     with patch("githelper.app.orchestrator.get_default_data_dir", return_value=tmp_path), \
@@ -1536,7 +1537,7 @@ def test_version_is_1_1_1_across_app_and_packaging(tmp_path: Path) -> None:
         orch = Orchestrator(db_path=tmp_path / "ver.db")
         try:
             orch.run(["GitHelper.exe", "--autostart"])
-            assert app.applicationVersion() == "1.1.1"
+            assert app.applicationVersion() == "1.1.2"
         finally:
             orch.shutdown()
 
@@ -1596,10 +1597,11 @@ def test_updater_semver_mode_detection_and_strict_sha256_verification(tmp_path: 
     from githelper.core import updater
 
     # Semver comparison
+    assert updater.is_newer_version("v1.1.2", "1.1.1") is True
     assert updater.is_newer_version("v1.1.1", "1.1.0") is True
-    assert updater.is_newer_version("1.2.0", "1.1.1") is True
-    assert updater.is_newer_version("v1.1.1", "1.1.1") is False
-    assert updater.is_newer_version("1.0.0", "1.1.1") is False
+    assert updater.is_newer_version("1.2.0", "1.1.2") is True
+    assert updater.is_newer_version("v1.1.2", "1.1.2") is False
+    assert updater.is_newer_version("1.1.1", "1.1.2") is False
 
     # Redirect / URL allowlist
     assert updater.is_safe_release_url("https://github.com/abhishekkr9406/Git-Helper/releases/latest") is True
@@ -1933,6 +1935,290 @@ def test_startup_handles_non_git_deleted_and_corrupted_repos_without_crashing(tm
             dialog_text = mock_crit.call_args[0][2]
             assert "ghp_SuperSecretTestValue12345" not in dialog_text
             assert "[REDACTED_GH_TOKEN]" in dialog_text
+
+
+def test_stage_files_literal_pathspecs_unborn_head_and_git_version_fallback(tmp_path: Path) -> None:
+    """stage_files uses --literal-pathspecs + NUL stdin without trailing `--`, handles [1]/spaces/Unicode/D/R & unborn HEAD, and falls back < 2.25."""
+    repo = tmp_path / "repo_literal"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(repo), check=True)
+
+    # 1. Unborn HEAD with brackets, spaces, subfolder, and Unicode
+    (repo / "folder with spaces").mkdir()
+    (repo / "report [1].txt").write_text("bracket content\n", encoding="utf-8")
+    (repo / "folder with spaces" / "café résumé [2].md").write_text("unicode content\n", encoding="utf-8")
+    (repo / "old_name [3].txt").write_text("rename source\n", encoding="utf-8")
+    (repo / "to_delete [4].txt").write_text("will be deleted later\n", encoding="utf-8")
+
+    recorded_cmds: list[tuple[list[str], bytes | None]] = []
+    real_run = git_client._run_git
+
+    def _spy_run_git(
+        repo_path: Path,
+        args: list[str],
+        timeout: float = 10.0,
+        check_repo: bool = True,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((list(args), input_bytes))
+        return real_run(
+            repo_path,
+            args,
+            timeout=timeout,
+            check_repo=check_repo,
+            input_bytes=input_bytes,
+        )
+
+    selected_initial = [
+        "./report [1].txt",
+        "folder with spaces\\café résumé [2].md",
+        "old_name [3].txt",
+        "to_delete [4].txt",
+    ]
+    with patch("githelper.git_integration.git_client._run_git", side_effect=_spy_run_git):
+        sha1 = git_client.selective_stage_and_commit(repo, "Initial commit with brackets and unicode", selected_initial)
+
+    assert len(sha1) == 40
+    # Verify NO `git reset` was ever called on unborn HEAD
+    assert not any(args and args[0] == "reset" for args, _ in recorded_cmds)
+    add_calls = [(args, inp) for args, inp in recorded_cmds if "add" in args]
+    assert len(add_calls) == 1
+    add_args, add_stdin = add_calls[0]
+    assert add_args[:2] == ["--literal-pathspecs", "add"]
+    assert "--pathspec-from-file=-" in add_args
+    assert "--pathspec-file-nul" in add_args
+    assert add_args[-1] != "--"  # NEVER trailing `--` with --pathspec-from-file=-
+    assert add_stdin is not None
+    assert b"report [1].txt\0" in add_stdin
+    assert b"folder with spaces/caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9 [2].md\0" in add_stdin
+
+    # 2. Subsequent commit testing tracked deletion [D] and rename [R]
+    (repo / "to_delete [4].txt").unlink()
+    subprocess.run(
+        ["git", "mv", "old_name [3].txt", "renamed_target [3].txt"],
+        cwd=str(repo),
+        check=True,
+    )
+    sha2 = git_client.selective_stage_and_commit(
+        repo,
+        "Delete and rename files cleanly",
+        ["to_delete [4].txt", "renamed_target [3].txt"],
+    )
+    assert len(sha2) == 40 and sha2 != sha1
+
+    # 3. Git < 2.25 chunked fallback (batches of 50 with `--literal-pathspecs add -- <batch>`)
+    batch_files: list[str] = []
+    for idx in range(65):
+        name = f"batch_{idx:02d} [x].txt"
+        (repo / name).write_text(f"data {idx}\n", encoding="utf-8")
+        batch_files.append(name)
+
+    recorded_cmds.clear()
+    with patch("githelper.git_integration.git_client._run_git", side_effect=_spy_run_git):
+        git_client.stage_files(repo, batch_files, git_version=(2, 20, 1))
+
+    fallback_adds = [args for args, inp in recorded_cmds if "add" in args and inp is None]
+    assert len(fallback_adds) == 2
+    assert fallback_adds[0][:4] == ["--literal-pathspecs", "add", "--", "batch_00 [x].txt"]
+    assert len(fallback_adds[0][3:]) == 50
+    assert len(fallback_adds[1][3:]) == 15
+
+
+def test_commit_auto_fills_missing_git_identity_and_filters_transient_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Commits auto-populate missing local user.name/email and skip Office ~$ locks & vanished untracked files."""
+    empty_global_cfg = tmp_path / "empty.gitconfig"
+    empty_global_cfg.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    repo = tmp_path / "fresh_user_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+
+    (repo / "app [1].py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "~$report.docx").write_text("lock", encoding="utf-8")
+    (repo / "~$budget.xlsx").write_text("lock", encoding="utf-8")
+    (repo / "Thumbs.db").write_text("junk", encoding="utf-8")
+    (repo / "desktop.ini").write_text("junk", encoding="utf-8")
+    (repo / "~WRL0001.tmp").write_text("lock", encoding="utf-8")
+
+    selected = [
+        "app [1].py",
+        "~$report.docx",
+        "~$budget.xlsx",
+        "Thumbs.db",
+        "desktop.ini",
+        "~WRL0001.tmp",
+        "vanished_untracked.txt",
+    ]
+    sha = git_client.selective_stage_and_commit(
+        repo,
+        "First clean save without preconfigured git identity",
+        selected,
+        author_name="octo-user",
+        github_user_id=4242,
+    )
+    assert len(sha) == 40
+
+    cfg_name, cfg_email = git_client.get_git_user_identity(repo)
+    assert cfg_name == "octo-user"
+    assert cfg_email == "4242+octo-user@users.noreply.github.com"
+
+    show_res = subprocess.run(
+        ["git", "show", "--stat", "--oneline", sha],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "app [1].py" in show_res.stdout
+    assert "~$report.docx" not in show_res.stdout
+    assert "Thumbs.db" not in show_res.stdout
+
+
+def test_git_error_diagnosis_and_recovery_actions_cover_all_user_errors(tmp_path: Path) -> None:
+    """GitCommandFailedError exposes redacted stderr and diagnose_git_failure classifies every recovery case."""
+    from githelper.git_integration.errors import (
+        GitAuthError,
+        GitCommandFailedError,
+        GitFileLockedError,
+    )
+
+    err = GitCommandFailedError(
+        command="git add",
+        exit_code=128,
+        stdout="",
+        stderr="fatal: cannot lock using token ghp_LeakValue123456",
+    )
+    assert "exit code 128" in str(err)
+    assert "fatal: cannot lock" in str(err)
+    assert "ghp_LeakValue123456" not in str(err)
+    assert "[REDACTED_GH_TOKEN]" in str(err)
+
+    locked_res = MagicMock(
+        returncode=128,
+        stdout="",
+        stderr="error: open('docs/report.xlsx'): Permission denied\nfatal: unable to index file 'docs/report.xlsx'\n",
+    )
+    with pytest.raises(GitFileLockedError) as exc_lock:
+        git_client._handle_git_error(locked_res, "git add", selected_files=["docs/report.xlsx", "src/main.py"])
+    assert not isinstance(exc_lock.value, GitAuthError)
+    diag_lock = git_client.diagnose_git_failure(exc_lock.value, selected_files=["docs/report.xlsx", "src/main.py"])
+    assert diag_lock.kind == "locked_file"
+    assert diag_lock.target_path == "docs/report.xlsx"
+
+    diag_own = git_client.diagnose_git_failure(
+        "fatal: detected dubious ownership in repository at 'C:/Shared/repo'",
+        repo_path=tmp_path,
+    )
+    assert diag_own.kind == "dubious_ownership"
+
+    repo = tmp_path / "lock_repo"
+    (repo / ".git").mkdir(parents=True)
+    lock_file = repo / ".git" / "index.lock"
+    lock_file.write_text("stale", encoding="utf-8")
+
+    with patch("githelper.git_integration.git_client.is_git_process_running", return_value=False):
+        diag_stale = git_client.diagnose_git_failure(
+            "fatal: Unable to create '.git/index.lock': File exists.",
+            repo_path=repo,
+        )
+        assert diag_stale.kind == "stale_index_lock"
+        assert diag_stale.can_clear_stale_lock is True
+        assert git_client.clear_stale_index_lock(repo) is True
+        assert not lock_file.exists()
+
+    lock_file.write_text("busy", encoding="utf-8")
+    with patch("githelper.git_integration.git_client.is_git_process_running", return_value=True):
+        diag_busy = git_client.diagnose_git_failure(
+            "fatal: Unable to create '.git/index.lock': File exists.",
+            repo_path=repo,
+        )
+        assert diag_busy.kind == "stale_index_lock"
+        assert diag_busy.can_clear_stale_lock is False
+
+    diag_emb = git_client.diagnose_git_failure(
+        "error: 'vendor/nested-lib/' does not have a commit checked out\nfatal: adding files failed",
+        selected_files=["src/app.py", "vendor/nested-lib/mod.py"],
+    )
+    assert diag_emb.kind == "embedded_git"
+    assert diag_emb.target_path == "vendor/nested-lib"
+
+    assert git_client.diagnose_git_failure("refusing to allow without `workflow` scope").kind == "workflow_scope"
+    assert git_client.diagnose_git_failure("! [rejected] main -> main (non-fast-forward)").kind == "non_fast_forward"
+
+
+def test_commit_push_dialog_displays_full_redacted_stderr_and_skips_locked_file(tmp_path: Path) -> None:
+    """CommitPushDialog shows redacted stderr box, Copy Error Details, and 1-click Skip Locked File recovery."""
+    from PySide6.QtWidgets import QPushButton
+
+    from githelper.git_integration.errors import GitCommandFailedError
+    from githelper.ui.dialogs.commit_push_dialog import CommitPushDialog
+
+    _ = QApplication.instance() or QApplication([])
+    repo, _remote = _init_repo_with_remote(tmp_path, "dialog_err_repo")
+    (repo / "locked [1].docx").write_text("locked data\n", encoding="utf-8")
+    (repo / "good.py").write_text("print('good')\n", encoding="utf-8")
+
+    dlg = CommitPushDialog(repo, files=["locked [1].docx", "good.py"])
+    dlg.message_input.setText("Save remaining work")
+    dlg.show()
+    QApplication.processEvents()
+
+    fake_err = GitCommandFailedError(
+        command="git add",
+        exit_code=128,
+        stdout="",
+        stderr="error: unable to index file 'locked [1].docx': Permission denied (using ghp_SecretToken999)",
+    )
+    dlg._show_commit_failure_view(fake_err)
+    QApplication.processEvents()
+
+    assert dlg.error_panel.isVisible() is True
+    details_txt = dlg.error_details_edit.toPlainText()
+    assert "exit code 128" in details_txt
+    assert "unable to index file 'locked [1].docx'" in details_txt
+    assert "ghp_SecretToken999" not in details_txt
+    assert "[REDACTED_GH_TOKEN]" in details_txt
+
+    skip_btn: QPushButton | None = None
+    for idx in range(dlg.error_recovery_row.count()):
+        item = dlg.error_recovery_row.itemAt(idx)
+        w = item.widget() if item else None
+        if isinstance(w, QPushButton) and "Skip Locked File" in w.text():
+            skip_btn = w
+            break
+    assert skip_btn is not None
+
+    with patch.object(dlg, "_start_commit_and_push") as mock_retry:
+        skip_btn.click()
+        QApplication.processEvents()
+        assert dlg._files == ["good.py"]
+        mock_retry.assert_called_once()
+    dlg.close()
+
+
+def test_connect_dialog_hd_token_guide_and_full_size_preview(tmp_path: Path) -> None:
+    """2x HD token_guide.png renders at >=1700px wide and ConnectGitHubDialog exposes View Full-Size Guide."""
+    from PySide6.QtGui import QPixmap
+
+    from githelper.assets import get_token_guide_path
+    from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
+
+    _ = QApplication.instance() or QApplication([])
+    pix = QPixmap(str(get_token_guide_path()))
+    assert not pix.isNull()
+    assert pix.width() >= 1700 and pix.height() >= 800
+
+    store = StateStore(tmp_path / "hd_guide.db")
+    gh = GitHubService(store)
+    dlg = ConnectGitHubDialog(gh, open_browser=False)
+    assert "View Full-Size Guide" in dlg.full_guide_btn.text()
+    dlg.close()
 
 
 

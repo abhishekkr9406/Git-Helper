@@ -6,8 +6,8 @@ Only the latest `1.1.x` release line receives security fixes and verified in-pla
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `1.1.x` | **Supported ✓** | Active release line (`v1.1.1` latest) |
-| `1.0.x` | Unsupported | Please upgrade in place to `v1.1.1` |
+| `1.1.x` | **Supported ✓** | Active release line (`v1.1.2` latest) |
+| `1.0.x` | Unsupported | Please upgrade in place to `v1.1.2` |
 
 ---
 

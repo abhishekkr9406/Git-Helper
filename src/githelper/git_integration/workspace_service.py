@@ -247,20 +247,20 @@ def stage_and_push_non_git_source(
         if not copied_rel_paths:
             return False, "", "None of the selected files could be found in the source directory."
 
-        # 4. Commit selected files in workspace
-        head_chk = git_client._run_git(ws_path, ["rev-parse", "HEAD"], check_repo=False, timeout=3.0)
-        if head_chk.returncode == 0:
-            git_client._run_git(ws_path, ["reset", "HEAD", "--"], check_repo=False, timeout=5.0)
-        else:
-            git_client._run_git(ws_path, ["rm", "--cached", "-r", "--ignore-unmatch", "."], check_repo=False, timeout=5.0)
-
-        add_res = git_client._run_git(ws_path, ["add", "--", *copied_rel_paths], check_repo=True, timeout=15.0)
-        git_client._handle_git_error(add_res, "git add")
+        # 4. Commit selected files in workspace (uses literal pathspecs, longpaths, and stdin NUL)
+        git_client.unstage_all_safely(ws_path)
+        git_client.stage_files(ws_path, copied_rel_paths)
 
         diff_res = git_client._run_git(ws_path, ["diff", "--cached", "--quiet"], check_repo=False, timeout=5.0)
+        head_chk = git_client._run_git(ws_path, ["rev-parse", "--verify", "HEAD"], check_repo=False, timeout=3.0)
         if diff_res.returncode == 0 and head_chk.returncode == 0:
             sha = head_chk.stdout.strip()
         else:
+            git_client.ensure_local_git_identity(
+                ws_path,
+                fallback_name=author_name,
+                fallback_email=author_email,
+            )
             identity_args = git_client.resolve_commit_identity_args(
                 ws_path,
                 fallback_name=author_name,

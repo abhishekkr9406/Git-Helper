@@ -14,7 +14,7 @@ body:
     attributes:
       label: GitHelper Version
       description: Check Settings -> General -> Current Version (or the title/release file name).
-      placeholder: e.g. v1.1.1 (Installer / Standalone EXE / Portable ZIP)
+      placeholder: e.g. v1.1.2 (Installer / Standalone EXE / Portable ZIP)
     validations:
       required: true
 

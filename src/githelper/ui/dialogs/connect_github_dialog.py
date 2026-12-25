@@ -277,12 +277,25 @@ class ConnectGitHubDialog(QDialog):
 
         g_layout.addLayout(top_step_row)
 
-        # Toggleable Visual Guide Header + Bundled Image
+        # Toggleable Visual Guide Header + Full-Size Preview Button
+        guide_hdr = QHBoxLayout()
+        guide_hdr.setSpacing(10)
+
         self.guide_toggle_btn = QPushButton("▾ Hide Visual Guide", self.guide_card)
         self.guide_toggle_btn.setFlat(True)
         self.guide_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.guide_toggle_btn.clicked.connect(self._toggle_visual_guide)
-        g_layout.addWidget(self.guide_toggle_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        guide_hdr.addWidget(self.guide_toggle_btn)
+
+        guide_hdr.addStretch()
+
+        self.full_guide_btn = QPushButton("View Full-Size Guide", self.guide_card)
+        self.full_guide_btn.setObjectName("secondaryButton")
+        self.full_guide_btn.setFixedHeight(26)
+        self.full_guide_btn.clicked.connect(self._open_full_size_guide)
+        guide_hdr.addWidget(self.full_guide_btn)
+
+        g_layout.addLayout(guide_hdr)
 
         self.guide_image_frame = QFrame(self.guide_card)
         self.guide_image_frame.setObjectName("guidePreviewFrame")
@@ -398,12 +411,78 @@ class ConnectGitHubDialog(QDialog):
         pixmap = QPixmap(str(guide_path))
         if pixmap.isNull():
             self.guide_image_label.setText(
-                "1. Review pre-checked permissions  →  2. Click Generate token  →  3. Copy & Paste token"
+                "1. Review Note & Expiration  →  2. Check Scopes  →  3. Generate token  →  4. Copy & Paste"
             )
             return
-        scaled = pixmap.scaledToWidth(568, Qt.TransformationMode.SmoothTransformation)
+        dpr = self.devicePixelRatioF() or 1.0
+        target_w = round(568 * max(2.0, dpr))
+        scaled = pixmap.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+        scaled.setDevicePixelRatio(max(2.0, dpr))
         self.guide_image_label.setPixmap(scaled)
-        self.guide_image_label.setFixedHeight(scaled.height())
+        logical_h = max(180, round(scaled.height() / max(2.0, dpr)))
+        self.guide_image_label.setFixedHeight(logical_h)
+
+    def _open_full_size_guide(self) -> None:
+        """Open the HD visual token guide in a clean zoomable preview window."""
+        guide_path = get_token_guide_path()
+        raw_pix = QPixmap(str(guide_path))
+        if raw_pix.isNull():
+            return
+        t = get_current_tokens()
+
+        preview = QDialog(self)
+        preview.setWindowTitle("GitHub Token Setup Guide (Full Size)")
+        preview.resize(960, 560)
+        preview.setStyleSheet(f"QDialog {{ background-color: {t.bg_window}; color: {t.text_primary}; }}")
+
+        vlay = QVBoxLayout(preview)
+        vlay.setContentsMargins(14, 12, 14, 12)
+        vlay.setSpacing(10)
+
+        zoom_state = {"scale": 1.0}
+        scroll = QScrollArea(preview)
+        scroll.setWidgetResizable(True)
+        img_lbl = QLabel(preview)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        scroll.setWidget(img_lbl)
+
+        def _render_zoom() -> None:
+            raw_copy = raw_pix.copy()
+            raw_copy.setDevicePixelRatio(1.0)
+            target_w = max(480, round(900 * zoom_state["scale"]))
+            scaled_p = raw_copy.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
+            img_lbl.setPixmap(scaled_p)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        tip = QLabel("Use Fit / Zoom controls to inspect GitHub token settings clearly:", preview)
+        tip.setStyleSheet(f"color: {t.text_secondary};")
+        bar.addWidget(tip, 1)
+
+        def _set_zoom(val: float) -> None:
+            zoom_state["scale"] = max(0.6, min(2.2, val))
+            _render_zoom()
+
+        for text, fn in (
+            ("Fit", lambda: _set_zoom(1.0)),
+            ("Zoom -", lambda: _set_zoom(zoom_state["scale"] - 0.25)),
+            ("Zoom +", lambda: _set_zoom(zoom_state["scale"] + 0.25)),
+            ("Native HD", lambda: _set_zoom(max(1.5, raw_pix.width() / 900.0))),
+        ):
+            btn = QPushButton(text, preview)
+            btn.setObjectName("secondaryButton")
+            btn.clicked.connect(fn)
+            bar.addWidget(btn)
+
+        close_b = QPushButton("Close", preview)
+        close_b.setObjectName("primaryButton")
+        close_b.clicked.connect(preview.accept)
+        bar.addWidget(close_b)
+
+        vlay.addLayout(bar)
+        vlay.addWidget(scroll, 1)
+        _render_zoom()
+        preview.exec()
 
     def _apply_dialog_theme(self) -> None:
         t = get_current_tokens()

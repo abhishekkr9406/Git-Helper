@@ -7,7 +7,7 @@ Licensed under the **GNU Lesser General Public License v3.0 or later (`LGPL-3.0-
 
 ## Bundled Runtime Dependencies
 
-The Windows standalone executable (`GitHelper.exe`), installer (`GitHelper-Setup-v1.1.1.exe`), and portable archive bundle the following open-source libraries inside the distribution:
+The Windows standalone executable (`GitHelper.exe`), installer (`GitHelper-Setup-v1.1.2.exe`), and portable archive bundle the following open-source libraries inside the distribution:
 
 | Package | Version | License | Source / Upstream |
 | :--- | :--- | :--- | :--- |

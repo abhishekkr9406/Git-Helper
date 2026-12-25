@@ -117,6 +117,14 @@ class GitHubConnectionStatus:
     avatar_url: str = ""
     message: str = ""
     has_auth_issue: bool = False
+    user_id: int | None = None
+
+
+def _read_github_user_id_cache(username: str) -> int | None:
+    return _USER_ID_CACHE.get(username.lower()) if username else None
+
+
+_USER_ID_CACHE: dict[str, int] = {}
 
 
 class GitHubService:
@@ -243,6 +251,7 @@ class GitHubService:
                     username=username,
                     auth_method=token_auth_label,
                     message=f"Authenticated with GitHub API as @{username}",
+                    user_id=_read_github_user_id_cache(username),
                 )
             if "Invalid GitHub token" in msg or "401" in msg:
                 return GitHubConnectionStatus(
@@ -428,6 +437,9 @@ class GitHubService:
             ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 username = str(data.get("login", "")).strip() or self._resolve_fallback_username()
+                uid_raw = data.get("id")
+                if isinstance(uid_raw, int) and username:
+                    _USER_ID_CACHE[username.lower()] = uid_raw
                 return True, username, ""
         except urllib.error.HTTPError as e:
             if e.code == 401:

@@ -150,7 +150,7 @@ def normalize_version_string(version_str: str) -> str:
 
 
 def parse_semver(version_str: str) -> tuple[int, ...]:
-    """Parse numeric semantic version tuple (e.g. 'v1.1.1' -> (1, 1, 1))."""
+    """Parse numeric semantic version tuple (e.g. 'v1.2.3' -> (1, 2, 3))."""
     clean = normalize_version_string(version_str)
     if not clean:
         return (0, 0, 0)

@@ -3,7 +3,7 @@
 ; automatic graceful pre-install shutdown (--quit), and zero loss of %LOCALAPPDATA% data.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.1.2"
 #endif
 
 #define AppName "GitHelper"

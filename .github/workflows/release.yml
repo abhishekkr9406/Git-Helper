@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (leave blank to read pyproject.toml, e.g. 1.1.1)"
+        description: "Release version (leave blank to read pyproject.toml, e.g. 1.1.2)"
         required: false
         default: ""
 

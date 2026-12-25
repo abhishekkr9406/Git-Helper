@@ -13,7 +13,7 @@ from typing import Final
 
 APP_NAME: Final[str] = "GitHelper"
 APP_AUTHOR: Final[str] = "GitHelper"
-APP_VERSION: Final[str] = "1.1.1"
+APP_VERSION: Final[str] = "1.1.2"
 
 # ---------------------------------------------------------------------------
 # Timing & Delays

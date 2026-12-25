@@ -75,11 +75,14 @@ from githelper.ui.dialogs.commit_push_dialog import (
     CommitPushDialog,
     CommitPushWorker,
     ForkAndPushWorker,
+    GitErrorRecoveryDialog,
     NonGitPushWorker,
     PublishRepoWorker,
     RetryPushWorker,
     SyncForkWorker,
     UpdatePullWorker,
+    exclude_file_from_selection,
+    exclude_subfolder_from_selection,
 )
 from githelper.ui.dialogs.connect_github_dialog import ConnectGitHubDialog
 from githelper.ui.dialogs.connect_repository_dialog import ConnectRepositoryDialog
@@ -555,6 +558,12 @@ class MainWindow(QMainWindow):
         mf_layout.addWidget(self.missing_folder_desc)
 
         mf_btn_row = QHBoxLayout()
+        self.missing_trust_btn = QPushButton("Trust This Folder && Retry", self.missing_folder_card)
+        self.missing_trust_btn.setObjectName("primaryButton")
+        self.missing_trust_btn.setVisible(False)
+        self.missing_trust_btn.clicked.connect(self._on_trust_current_folder_clicked)
+        mf_btn_row.addWidget(self.missing_trust_btn)
+
         self.missing_remove_btn = QPushButton("Remove from List", self.missing_folder_card)
         self.missing_remove_btn.setObjectName("dangerButton")
         self.missing_remove_btn.clicked.connect(self._on_remove_missing_repo_clicked)
@@ -816,7 +825,7 @@ class MainWindow(QMainWindow):
 
         self.tag_input = QLineEdit(self)
         self.tag_input.setFixedWidth(150)
-        self.tag_input.setPlaceholderText("Tag (e.g. v1.1.1)")
+        self.tag_input.setPlaceholderText("Tag (e.g. v1.1.2)")
         self.tag_input.setToolTip("Optional Git version tag created on commit & push")
         action_bar.addWidget(self.tag_input)
 
@@ -888,6 +897,16 @@ class MainWindow(QMainWindow):
         if self._current_repo_path is not None:
             self.remove_repository_requested.emit(self._current_repo_path)
 
+    def _on_trust_current_folder_clicked(self) -> None:
+        if self._current_repo_path is None:
+            return
+        try:
+            git_client.add_safe_directory(self._current_repo_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Trust Folder Failed", redact_secrets(str(exc)))
+            return
+        self._refresh_selected_repo_details()
+
     def _refresh_selected_repo_details(self) -> None:
         """Refresh selected repository overview, Files to Save, and Versions / History safely."""
         t = get_current_tokens()
@@ -926,9 +945,11 @@ class MainWindow(QMainWindow):
         if not exists_dir:
             self.welcome_card.setVisible(False)
             self.missing_folder_card.setVisible(True)
+            self.missing_folder_title.setText("Folder Not Found on Disk")
             self.missing_folder_desc.setText(
                 f"{diag_msg}\n\nMissing path: {repo_path}"
             )
+            self.missing_trust_btn.setVisible(False)
             self.repo_card.setVisible(False)
             self.repo_work_tabs.setVisible(False)
             self.action_bar_widget.setVisible(False)
@@ -940,8 +961,26 @@ class MainWindow(QMainWindow):
             self.open_gh_btn.setVisible(False)
             return
 
+        if not is_git and not has_corrupt_git and "dubious ownership" in diag_msg.lower():
+            self.welcome_card.setVisible(False)
+            self.missing_folder_card.setVisible(True)
+            self.missing_folder_title.setText("Folder Ownership Verification Required")
+            self.missing_folder_desc.setText(
+                f"{diag_msg}\n\nFolder: {repo_path}"
+            )
+            self.missing_trust_btn.setVisible(True)
+            self.repo_card.setVisible(False)
+            self.repo_work_tabs.setVisible(False)
+            self.action_bar_widget.setVisible(False)
+            self.remove_repo_btn.setEnabled(True)
+            self.files_list.clear()
+            self.commit_push_btn.setEnabled(False)
+            self.open_gh_btn.setVisible(False)
+            return
+
         self.welcome_card.setVisible(False)
         self.missing_folder_card.setVisible(False)
+        self.missing_trust_btn.setVisible(False)
         self.repo_card.setVisible(True)
         self.repo_work_tabs.setVisible(True)
         self.action_bar_widget.setVisible(True)
@@ -1587,12 +1626,22 @@ class MainWindow(QMainWindow):
         )
         self.repo_status_banner.setVisible(True)
 
-    def _resolve_github_author(self) -> tuple[str, str]:
-        """Return `(username, noreply_email)` from connected GitHub account when available."""
+    def _resolve_github_identity(self) -> tuple[str, str, int | None]:
+        """Return `(username, noreply_email, user_id)` from connected GitHub account when available."""
         gh_status = self.github_service.get_connection_status()
         if gh_status.is_connected and gh_status.username:
-            return gh_status.username, f"{gh_status.username}@users.noreply.github.com"
-        return "", ""
+            email = (
+                f"{gh_status.user_id}+{gh_status.username}@users.noreply.github.com"
+                if gh_status.user_id
+                else f"{gh_status.username}@users.noreply.github.com"
+            )
+            return gh_status.username, email, gh_status.user_id
+        return "", "", None
+
+    def _resolve_github_author(self) -> tuple[str, str]:
+        """Return `(username, noreply_email)` from connected GitHub account when available."""
+        name, email, _uid = self._resolve_github_identity()
+        return name, email
 
     def _ensure_git_identity(self, repo_path: Path) -> bool:
         name, email = git_client.get_git_user_identity(repo_path)
@@ -1797,19 +1846,8 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        current_changed = git_client.get_changed_files(repo_path)
-        current_fps = {fp for _, fp in current_changed}
-        for sf in selected_files:
-            if sf not in current_fps:
-                QMessageBox.warning(
-                    self,
-                    "Working Tree Changed",
-                    f"Repository changed since you selected the files. '{sf}' is no longer modified.\n\nRefreshing file list.",
-                )
-                self._refresh_selected_repo_details()
-                return
-
         t = get_current_tokens()
+        self._last_direct_commit_args = (message, list(selected_files), version_tag)
         self._is_operating = True
         self.retry_push_btn.setVisible(False)
         self.pull_retry_btn.setVisible(False)
@@ -1824,7 +1862,7 @@ class MainWindow(QMainWindow):
             f"color: {t.accent_text}; background-color: {t.info_bg}; padding: 6px 10px; border-radius: 4px;"
         )
 
-        author_name, author_email = self._resolve_github_author()
+        author_name, author_email, github_user_id = self._resolve_github_identity()
         self._op_thread = QThread(self)
         self._op_worker = CommitPushWorker(
             repo_path,
@@ -1833,8 +1871,9 @@ class MainWindow(QMainWindow):
             version_tag=version_tag,
             author_name=author_name,
             author_email=author_email,
+            github_user_id=github_user_id,
         )
-        self._op_worker.moveToThread(self._op_thread)
+        self._op_worker.moveToThread(self._thread if hasattr(self, "_thread") and False else self._op_thread)
 
         self._op_thread.started.connect(self._op_worker.run)
         self._op_worker.progress_status.connect(self.repo_status_banner.setText)
@@ -1852,6 +1891,7 @@ class MainWindow(QMainWindow):
         error_msg: str,
     ) -> None:
         err_type = getattr(self._op_worker, "last_error_type", "") if self._op_worker else ""
+        last_exc = getattr(self._op_worker, "last_exception", None) if self._op_worker else None
         if self._op_thread:
             self._op_thread.quit()
             self._op_thread.wait()
@@ -1905,21 +1945,63 @@ class MainWindow(QMainWindow):
             elif is_perm:
                 self._offer_fork_after_permission_error(repo_path)
             else:
-                QMessageBox.warning(
-                    self,
-                    "Push Failed (Commit Safe)",
-                    f"Your work was committed locally (commit {short_sha}), but could not be pushed to GitHub.\n\n"
-                    f"Reason: {safe_err}\n\n"
-                    "Click 'Retry Push' to push without creating a duplicate commit, or 'Reconnect GitHub' to fix auth.",
-                )
+                diag = git_client.diagnose_git_failure(last_exc or safe_err, repo_path=repo_path)
+                if diag.kind in ("workflow_scope", "auth", "dubious_ownership"):
+                    dlg = GitErrorRecoveryDialog("Push Failed (Local Commit Safe)", diag, repo_path, parent=self)
+                    if dlg.exec() == QDialog.DialogCode.Accepted:
+                        if dlg.chosen_action == "reconnect":
+                            self.show_account_settings()
+                        elif dlg.chosen_action == "retry":
+                            self._start_direct_push(repo_path)
+                        elif dlg.chosen_action == "pull_retry":
+                            self._on_pull_and_retry_inline()
+                else:
+                    QMessageBox.warning(
+                        self,
+                        "Push Failed (Commit Safe)",
+                        f"Your work was committed locally (commit {short_sha}), but could not be pushed to GitHub.\n\n"
+                        f"Reason: {safe_err}\n\n"
+                        "Click 'Retry Push' to push without creating a duplicate commit, or 'Reconnect GitHub' to fix auth.",
+                    )
         else:
-            safe_err = redact_secrets(error_msg)
+            last_msg, last_files, last_tag = getattr(
+                self, "_last_direct_commit_args", ("", [], "")
+            )
+            diag = git_client.diagnose_git_failure(
+                last_exc or error_msg,
+                repo_path=repo_path,
+                selected_files=last_files,
+            )
+            safe_err = redact_secrets(diag.headline)
             self.repo_status_banner.setText(f"✗ Commit failed: {safe_err}")
             self.repo_status_banner.setStyleSheet(
                 f"color: {t.danger}; background-color: {t.bg_card}; padding: 6px 10px; border-radius: 4px;"
             )
+            dlg = GitErrorRecoveryDialog("Commit Failed", diag, repo_path, parent=self)
+            res = dlg.exec()
             self._refresh_selected_repo_details()
-            QMessageBox.critical(self, "Commit Failed", f"Failed to commit:\n\n{safe_err}")
+            if res == QDialog.DialogCode.Accepted and last_msg:
+                if dlg.chosen_action == "trust_folder":
+                    git_client.add_safe_directory(repo_path)
+                    self._refresh_selected_repo_details()
+                    self._start_direct_commit_and_push(repo_path, last_msg, last_files, last_tag)
+                elif dlg.chosen_action == "clear_lock":
+                    git_client.clear_stale_index_lock(repo_path)
+                    self._start_direct_commit_and_push(repo_path, last_msg, last_files, last_tag)
+                elif dlg.chosen_action == "skip_locked":
+                    all_fps = [fp for _st, fp in git_client.get_changed_files(repo_path)]
+                    updated = exclude_file_from_selection(last_files, all_fps, diag.target_path)
+                    if updated:
+                        self._start_direct_commit_and_push(repo_path, last_msg, updated, last_tag)
+                elif dlg.chosen_action == "exclude_subfolder":
+                    all_fps = [fp for _st, fp in git_client.get_changed_files(repo_path)]
+                    updated = exclude_subfolder_from_selection(last_files, all_fps, diag.target_path)
+                    if updated:
+                        self._start_direct_commit_and_push(repo_path, last_msg, updated, last_tag)
+                elif dlg.chosen_action == "reconnect":
+                    self.show_account_settings()
+                elif dlg.chosen_action == "retry":
+                    self._start_direct_commit_and_push(repo_path, last_msg, last_files, last_tag)
 
     def _on_retry_push_inline(self) -> None:
         if self._current_repo_path and not self._is_operating:
@@ -2048,7 +2130,7 @@ class MainWindow(QMainWindow):
             f"color: {t.accent_text}; background-color: {t.info_bg}; padding: 6px 10px; border-radius: 4px;"
         )
 
-        author_name, author_email = self._resolve_github_author()
+        author_name, author_email, github_user_id = self._resolve_github_identity()
         self._op_thread = QThread(self)
         self._op_worker = ForkAndPushWorker(
             repo_path=repo_path,
@@ -2060,6 +2142,7 @@ class MainWindow(QMainWindow):
             version_tag=version_tag,
             author_name=author_name,
             author_email=author_email,
+            github_user_id=github_user_id,
         )
         self._op_worker.moveToThread(self._op_thread)
         self._op_thread.started.connect(self._op_worker.run)
@@ -2317,7 +2400,7 @@ class MainWindow(QMainWindow):
             f"color: {t.accent_text}; background-color: {t.info_bg}; padding: 6px 10px; border-radius: 4px;"
         )
 
-        author_name, author_email = self._resolve_github_author()
+        author_name, author_email, github_user_id = self._resolve_github_identity()
         self._op_thread = QThread(self)
         self._op_worker = PublishRepoWorker(
             repo_path=repo_path,
@@ -2329,6 +2412,7 @@ class MainWindow(QMainWindow):
             selected_files=self._get_selected_files(),
             author_name=author_name,
             author_email=author_email,
+            github_user_id=github_user_id,
         )
         self._op_worker.moveToThread(self._op_thread)
         self._op_thread.started.connect(self._op_worker.run)

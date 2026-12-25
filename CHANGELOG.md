@@ -6,7 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [1.1.1] - 2026-12-25
+## [1.1.2] - 2026-12-25
+
+### Fixed
+- **Root-Cause Fix for `git add` Exit Code `128` & Hidden `stderr`:**
+  - Updated `GitCommandFailedError.__init__` so redacted Git `stderr` (and fallback `stdout`) are always included cleanly in exception messages instead of returning only `Git command failed (exit code 128): git add`.
+  - Replaced plain CLI `git add -- <paths>` calls with `git --literal-pathspecs -c core.longpaths=true -c core.quotepath=false add --pathspec-from-file=- --pathspec-file-nul` (with NO trailing `--`), normalizing all repo-relative POSIX paths and falling back automatically to 50-path chunked `--literal-pathspecs add -- <batch>` on Git `< 2.25`.
+  - Stopped running `git reset` on unborn `HEAD` (`0`-commit repos), fixed local file-lock `Permission denied` mis-classification (`GitFileLockedError` instead of false `GitAuthError`), and enabled `-c core.longpaths=true -c core.quotepath=false` across path operations (`status`, `add`, `commit`, `pull`, `push`).
+
+### Added
+- **Self-Healing Staging & Auto-Configuration (`git_client.py`):**
+  - Automatically configures missing local `git config user.name` and `user.email` (`<id>+<username>@users.noreply.github.com` / `<username>@users.noreply.github.com`) from the connected GitHub account before committing.
+  - Automatically filters transient untracked Office/OS lock files (`~$*.docx`, `~$*.xlsx`, `~$*.pptx`, `~*.tmp` locks, `Thumbs.db`, `desktop.ini`) and vanished untracked entries while preserving tracked deletions (`[D]`) and renames (`[R]`).
+- **Guided 1-Click Recovery Panel & Full Redacted Error Viewer (`CommitPushDialog` / `GitErrorRecoveryDialog`):**
+  - Replaced single-line error labels with a plain-English headline, a scrollable selectable redacted Git `stderr` box (`QPlainTextEdit`), **Copy Error Details**, and 1-click guided actions for **Skip Locked File & Commit Rest**, **Trust This Folder & Retry** (`safe.directory`), **Clear Stale Lock & Retry** (checks active `git.exe` processes first), **Exclude Subfolder & Commit Rest** (embedded `.git`), **Reconnect GitHub**, and **Update / Pull & Retry Push**.
+- **2x High-DPI Visual Token Guide & Zoomable Preview (`ConnectGitHubDialog`):**
+  - Upgraded `src/githelper/assets/token_guide.png` to crisp 2x dark-mode rendering covering Steps 1–4 (`GitHelper` note, `90 days` expiration, checked `repo`/`workflow`/`read:user`, unchecked `write:packages`/`delete:packages`, **Generate token**, and **Copy**) plus a **View Full-Size Guide** button opening a zoomable preview dialog.
+
+---
+
+## [1.1.1] - 2026-12-24
 
 ### Added
 - **Seamless In-Place Windows Upgrades:** Updated `installer/GitHelper.iss` with strict permanent `AppId` identity (`UsePreviousAppDir=yes`, `UsePreviousGroup=yes`, `UsePreviousTasks=yes`, `AppMutex=GitHelper_SingleInstance_Mutex_Key`, `CloseApplications=force`, `RestartApplications=yes`) and pre-install graceful `--quit` IPC signaling (`QLocalServer`) so upgrades run cleanly with zero duplicate icons, zero file-lock warnings, and preserved `%LOCALAPPDATA%` + Credential Manager data.
@@ -17,7 +36,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Eliminated startup and repository-selection `GitError` / `Not a git repository` crashes when a tracked folder was moved, deleted, non-Git with a stale DB flag, or contained a corrupted `.git` directory.
-- Synced repository metadata and release artifacts cleanly across `GitHelper.exe`, `GitHelper-Setup-v1.1.1.exe`, `GitHelper-Portable-v1.1.1-win64.zip`, and `SHA256SUMS.txt`.
 
 ---
 
@@ -52,6 +70,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+[1.1.2]: https://github.com/abhishekkr9406/Git-Helper/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/abhishekkr9406/Git-Helper/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/abhishekkr9406/Git-Helper/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/abhishekkr9406/Git-Helper/releases/tag/v1.0.0

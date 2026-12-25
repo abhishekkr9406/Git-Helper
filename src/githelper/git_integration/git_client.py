@@ -15,8 +15,13 @@ import shutil
 import subprocess
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+import psutil  # type: ignore[import-untyped]
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 from githelper.common.security import (
     resolve_safe_subpath,
@@ -39,10 +44,15 @@ from githelper.git_integration.errors import (
     GitAuthError,
     GitCommandFailedError,
     GitConflictError,
+    GitEmbeddedRepoError,
     GitError,
+    GitFailureDiagnosis,
+    GitFileLockedError,
+    GitIndexLockError,
     GitNetworkError,
     GitNonFastForwardError,
     GitNotFoundError,
+    GitOwnershipError,
     GitPermissionError,
     GitRepositoryError,
     GitWorkingTreeChangedError,
@@ -194,11 +204,248 @@ def _is_ssh_auth_failure(stderr: str) -> bool:
     )
 
 
+_GIT_VERSION_CACHE: dict[str, tuple[int, int, int]] = {}
+_TRANSIENT_EXACT_NAMES: frozenset[str] = frozenset({"thumbs.db", "desktop.ini"})
+_STAGE_BATCH_SIZE = 50
+
+
+def parse_git_version(version_output: str) -> tuple[int, int, int]:
+    """Parse `git --version` stdout (e.g., 'git version 2.47.1.windows.2') -> `(2, 47, 1)`."""
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", version_output or "")
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def get_git_version(git_exe: str | None = None) -> tuple[int, int, int]:
+    """Return installed Git version tuple cleanly via non-windowed subprocess."""
+    exe = git_exe or _get_git_path()
+    cached = _GIT_VERSION_CACHE.get(exe)
+    if cached is not None:
+        return cached
+
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+
+    try:
+        res = subprocess.run(
+            [exe, "--version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4.0,
+            **_get_subprocess_kwargs(),
+        )
+        ver = parse_git_version(res.stdout) if res.returncode == 0 else (0, 0, 0)
+    except Exception:
+        ver = (0, 0, 0)
+    _GIT_VERSION_CACHE[exe] = ver
+    return ver
+
+
+def _extract_git_subcommand(args: Sequence[str]) -> str:
+    """Return primary Git subcommand even when preceded by `-c key=val` or global flags."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-c":
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return ""
+
+
+_PATH_CONFIG_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"status", "add", "commit", "pull", "push", "diff", "diff-tree", "ls-files"}
+)
+
+
+def _inject_global_git_config_args(args: Sequence[str]) -> list[str]:
+    """Prepend Windows longpaths and quotepath=false config flags cleanly for path ops."""
+    subcmd = _extract_git_subcommand(args)
+    if subcmd not in _PATH_CONFIG_SUBCOMMANDS:
+        return list(args)
+    prefix: list[str] = []
+    joined = " ".join(args).lower()
+    if "core.longpaths" not in joined:
+        prefix.extend(["-c", "core.longpaths=true"])
+    if "core.quotepath" not in joined:
+        prefix.extend(["-c", "core.quotepath=false"])
+    return [*prefix, *args]
+
+
+def _resolve_git_dir(repo_path: Path) -> Path:
+    """Return actual `.git` directory path, handling `.git` `gitdir:` file indirection."""
+    dot_git = repo_path / ".git"
+    if dot_git.is_file():
+        with contextlib.suppress(Exception):
+            content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if content.lower().startswith("gitdir:"):
+                raw_target = content.split(":", 1)[1].strip()
+                target_path = Path(raw_target)
+                return target_path if target_path.is_absolute() else (repo_path / target_path)
+    return dot_git
+
+
+def is_git_process_running() -> bool:
+    """Return True if any active `git` / `git.exe` process is currently running."""
+    with contextlib.suppress(Exception):
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name in ("git", "git.exe"):
+                return True
+    return False
+
+
+def has_index_lock(repo_path: Path) -> Path | None:
+    """Return `.git/index.lock` path if present, else None."""
+    try:
+        lock_file = _resolve_git_dir(repo_path) / "index.lock"
+        return lock_file if lock_file.exists() else None
+    except OSError:
+        return None
+
+
+def clear_stale_index_lock(repo_path: Path) -> bool:
+    """Remove `.git/index.lock` safely ONLY when no `git` process is currently active."""
+    lock_file = has_index_lock(repo_path)
+    if lock_file is None:
+        return False
+    if is_git_process_running():
+        raise GitIndexLockError(
+            "Another Git process is currently active. Please wait a few seconds and retry.",
+            lock_path=str(lock_file),
+        )
+    try:
+        lock_file.unlink()
+        return True
+    except OSError as exc:
+        raise GitIndexLockError(
+            f"Could not remove stale lock file '{lock_file.name}': {exc}",
+            lock_path=str(lock_file),
+            stderr=str(exc),
+        ) from exc
+
+
+def has_dubious_ownership(repo_path: Path) -> tuple[bool, str]:
+    """Return `(True, redacted_stderr)` if Git refuses `repo_path` due to `safe.directory`."""
+    try:
+        if not repo_path.is_dir():
+            return False, ""
+        res = _run_git(repo_path, ["rev-parse", "--show-toplevel"], check_repo=False, timeout=4.0)
+        stderr_lower = res.stderr.lower()
+        if "dubious ownership" in stderr_lower:
+            return True, redact_secrets(res.stderr.strip())
+    except (GitError, OSError):
+        pass
+    return False, ""
+
+
+def add_safe_directory(repo_path: Path) -> None:
+    """Add normalized POSIX `repo_path` to Git global `safe.directory` without shell."""
+    git_exe = _get_git_path()
+    norm_dir = repo_path.resolve().as_posix()
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    res = subprocess.run(
+        [git_exe, "config", "--global", "--add", "safe.directory", norm_dir],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=6.0,
+        **_get_subprocess_kwargs(),
+    )
+    _handle_git_error(res, f"git config --global --add safe.directory {norm_dir}", repo_path=repo_path)
+
+
+def normalize_repo_relative_path(raw_path: str) -> str:
+    """Normalize a repository-relative file path to POSIX format without leading `./`."""
+    clean = (raw_path or "").strip("\r\n")
+    clean = clean.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
+    return clean
+
+
+def is_transient_lock_or_junk_file(rel_path: str) -> bool:
+    """Return True for transient Office locks (~$...), temp lock files, or Windows Explorer junk."""
+    norm = normalize_repo_relative_path(rel_path)
+    if not norm:
+        return False
+    name = PurePosixPath(norm).name
+    lower = name.lower()
+    if lower in _TRANSIENT_EXACT_NAMES:
+        return True
+    if name.startswith("~$"):
+        return True
+    if lower.startswith(".~lock."):
+        return True
+    return bool(
+        lower.endswith(".tmp")
+        and (name.startswith("~") or name.startswith(".$") or "lock" in lower)
+    )
+
+
+def _extract_locked_file_from_stderr(stderr: str, selected_files: Sequence[str] = ()) -> str:
+    """Extract the locked filename from Git `unable to index` / `Permission denied` output."""
+    patterns = (
+        r"unable to index file ['\"]([^'\"]+)['\"]",
+        r"error:\s*open\(['\"]([^'\"]+)['\"]\):\s*permission denied",
+        r"open\(['\"]([^'\"]+)['\"]\):\s*permission denied",
+        r"fatal:\s*cannot open ['\"]([^'\"]+)['\"]",
+        r"['\"]([^'\"]+)['\"]:\s*permission denied",
+    )
+    for pat in patterns:
+        m = re.search(pat, stderr, flags=re.IGNORECASE)
+        if m:
+            return normalize_repo_relative_path(m.group(1))
+    stderr_lower = stderr.lower()
+    for sf in selected_files:
+        norm = normalize_repo_relative_path(sf)
+        if norm and norm.lower() in stderr_lower:
+            return norm
+    return ""
+
+
+def _extract_embedded_repo_from_stderr(stderr: str, selected_files: Sequence[str] = ()) -> str:
+    """Extract embedded `.git` subfolder name from Git submodule/nested-repo errors."""
+    patterns = (
+        r"adding embedded git repository:\s*([^\r\n]+)",
+        r"['\"]([^'\"]+?)['\"]\s+does not have a commit checked out",
+        r"in unpopulated submodule\s+['\"]([^'\"]+)['\"]",
+    )
+    for pat in patterns:
+        m = re.search(pat, stderr, flags=re.IGNORECASE)
+        if m:
+            return normalize_repo_relative_path(m.group(1).strip("'\" ").rstrip("/"))
+    for sf in selected_files:
+        norm = normalize_repo_relative_path(sf).rstrip("/")
+        if norm and norm.lower() in stderr.lower():
+            return norm
+    return ""
+
+
 def _run_git(
     repo_path: Path,
     args: list[str],
     timeout: float = _DEFAULT_TIMEOUT,
     check_repo: bool = True,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a git command in the given repository path."""
     try:
@@ -206,15 +453,25 @@ def _run_git(
     except OSError as exc:
         raise GitRepositoryError(f"Cannot access folder {repo_path}: {exc}") from exc
 
-    if check_repo and args and args[0] not in ("init", "clone") and (
+    subcmd = _extract_git_subcommand(args)
+    if check_repo and subcmd not in ("init", "clone") and (
         not exists_dir or not is_git_repository(repo_path)
     ):
+        if exists_dir:
+            dubious, dub_err = has_dubious_ownership(repo_path)
+            if dubious:
+                raise GitOwnershipError(
+                    f"Git requires trusting this folder before reading or staging changes: {dub_err}",
+                    repo_path=str(repo_path),
+                    stderr=dub_err,
+                )
         raise GitRepositoryError(f"Not a git repository: {repo_path}")
 
     git_exe = _get_git_path()
-    cmd = [git_exe, *args]
+    full_args = _inject_global_git_config_args(args)
+    cmd = [git_exe, *full_args]
 
-    is_remote_op = bool(args and args[0] in ("push", "fetch", "pull", "ls-remote", "clone"))
+    is_remote_op = subcmd in ("push", "fetch", "pull", "ls-remote", "clone")
 
     def _exec_once(use_https_for_ssh: bool) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
@@ -233,6 +490,24 @@ def _run_git(
             startupinfo.wShowWindow = 0
 
         try:
+            if input_bytes is not None:
+                raw_res = subprocess.run(
+                    cmd,
+                    cwd=str(repo_path),
+                    env=env,
+                    input=input_bytes,
+                    capture_output=True,
+                    text=False,
+                    timeout=timeout,
+                    creationflags=creationflags,
+                    startupinfo=startupinfo,
+                )
+                return subprocess.CompletedProcess(
+                    args=raw_res.args,
+                    returncode=raw_res.returncode,
+                    stdout=raw_res.stdout.decode("utf-8", errors="replace"),
+                    stderr=raw_res.stderr.decode("utf-8", errors="replace"),
+                )
             return subprocess.run(
                 cmd,
                 cwd=str(repo_path),
@@ -246,10 +521,15 @@ def _run_git(
                 startupinfo=startupinfo,
             )
         except subprocess.TimeoutExpired as e:
+            out_s = (
+                e.stdout.decode("utf-8", errors="replace")
+                if isinstance(e.stdout, bytes)
+                else str(e.stdout or "")
+            )
             raise GitCommandFailedError(
                 command=redact_secrets(" ".join(cmd)),
                 exit_code=-1,
-                stdout=redact_secrets(str(e.stdout)) if e.stdout else "",
+                stdout=out_s,
                 stderr=f"Command timed out after {timeout} seconds",
             ) from e
         except Exception as e:
@@ -268,15 +548,50 @@ def _run_git(
     return result
 
 
-def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) -> None:
+def _handle_git_error(
+    result: subprocess.CompletedProcess[str],
+    cmd_str: str,
+    repo_path: Path | None = None,
+    selected_files: Sequence[str] = (),
+) -> None:
     """Translate non-zero exit codes into specific GitErrors with redacted user-friendly messages."""
     if result.returncode == 0:
         return
 
-    stderr = redact_secrets(result.stderr.strip())
-    stdout = redact_secrets(result.stdout.strip())
+    stderr = redact_secrets((result.stderr or "").strip())
+    stdout = redact_secrets((result.stdout or "").strip())
     safe_cmd = redact_secrets(cmd_str)
     stderr_lower = stderr.lower()
+    cmd_lower = safe_cmd.lower()
+    is_remote_cmd = any(tok in cmd_lower for tok in ("push", "fetch", "pull", "clone", "ls-remote"))
+
+    if "dubious ownership" in stderr_lower:
+        raise GitOwnershipError(
+            f"Git flagged this folder as untrusted (dubious ownership): {stderr}",
+            repo_path=str(repo_path or ""),
+            stderr=stderr,
+        )
+
+    if "index.lock" in stderr_lower and (
+        "file exists" in stderr_lower
+        or "unable to create" in stderr_lower
+        or "another git process" in stderr_lower
+    ):
+        lock_target = str(_resolve_git_dir(repo_path) / "index.lock") if repo_path else ".git/index.lock"
+        raise GitIndexLockError(
+            f"A lock file (.git/index.lock) is blocking this Git operation: {stderr}",
+            lock_path=lock_target,
+            stderr=stderr,
+        )
+
+    if "does not have a commit checked out" in stderr_lower or "adding embedded git repository" in stderr_lower:
+        sub = _extract_embedded_repo_from_stderr(stderr, selected_files)
+        label = sub or "a nested subfolder"
+        raise GitEmbeddedRepoError(
+            f"Subfolder '{label}' contains its own embedded .git folder without an initialized commit: {stderr}",
+            subfolder_path=sub,
+            stderr=stderr,
+        )
 
     if "conflict" in stderr_lower or "unmerged" in stderr_lower or "could not apply" in stderr_lower:
         raise GitConflictError(f"Merge conflict detected: {stderr}")
@@ -288,6 +603,21 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
             "Your GitHub token connected fine, but pushing files inside `.github/workflows/` "
             "requires the `workflow` permission (Classic token: check `workflow`; Fine-Grained token: "
             "Workflows = Read and write). Reconnect GitHub to upgrade your token, or uncheck workflow files."
+        )
+
+    # Distinguish local locked file / OS permission error from remote repository permission/auth error
+    if not is_remote_cmd and (
+        "unable to index file" in stderr_lower
+        or "the process cannot access the file" in stderr_lower
+        or "cannot open" in stderr_lower
+        or "permission denied" in stderr_lower
+    ):
+        locked = _extract_locked_file_from_stderr(stderr, selected_files)
+        target_msg = f"'{locked}'" if locked else "one of the selected files"
+        raise GitFileLockedError(
+            f"Close {target_msg} (currently locked or open in another program) or skip it for now.\n{stderr}",
+            file_path=locked,
+            stderr=stderr,
         )
 
     if any(
@@ -374,6 +704,130 @@ def _handle_git_error(result: subprocess.CompletedProcess[str], cmd_str: str) ->
     )
 
 
+def diagnose_git_failure(
+    error: BaseException | str,
+    repo_path: Path | None = None,
+    selected_files: Sequence[str] = (),
+) -> GitFailureDiagnosis:
+    """Classify any Git exception or message into a user-friendly diagnosis & 1-click recovery."""
+    if isinstance(error, GitFileLockedError):
+        target = error.file_path or _extract_locked_file_from_stderr(error.stderr or str(error), selected_files)
+        label = f"'{target}'" if target else "the locked file"
+        return GitFailureDiagnosis(
+            kind="locked_file",
+            headline=f"Close {label} in other apps, or skip it and commit everything else.",
+            details=redact_secrets(error.stderr or str(error)),
+            target_path=target,
+        )
+    if isinstance(error, GitOwnershipError):
+        return GitFailureDiagnosis(
+            kind="dubious_ownership",
+            headline="Git requires trusting this folder before modifying its index.",
+            details=redact_secrets(error.stderr or str(error)),
+            target_path=error.repo_path or str(repo_path or ""),
+        )
+    if isinstance(error, GitIndexLockError):
+        stale_ok = bool(repo_path and has_index_lock(repo_path) and not is_git_process_running())
+        return GitFailureDiagnosis(
+            kind="stale_index_lock",
+            headline="A Git lock file (.git/index.lock) is blocking this repository.",
+            details=redact_secrets(error.stderr or str(error)),
+            target_path=error.lock_path,
+            can_clear_stale_lock=stale_ok,
+        )
+    if isinstance(error, GitEmbeddedRepoError):
+        sub = error.subfolder_path or _extract_embedded_repo_from_stderr(error.stderr or str(error), selected_files)
+        label = f"'{sub}'" if sub else "an embedded subfolder"
+        return GitFailureDiagnosis(
+            kind="embedded_git",
+            headline=f"Subfolder {label} has its own nested .git repository with no checked-out commit.",
+            details=redact_secrets(error.stderr or str(error)),
+            target_path=sub,
+        )
+
+    raw_text = redact_secrets(str(error).strip())
+    if isinstance(error, GitCommandFailedError):
+        parts = [f"Command: {error.command} (exit code {error.exit_code})"]
+        if error.stderr:
+            parts.append(error.stderr)
+        elif error.stdout:
+            parts.append(error.stdout)
+        details = redact_secrets("\n".join(parts))
+    else:
+        details = raw_text
+
+    lower = details.lower()
+    if "dubious ownership" in lower:
+        return GitFailureDiagnosis(
+            kind="dubious_ownership",
+            headline="Git requires trusting this folder before modifying its index.",
+            details=details,
+            target_path=str(repo_path or ""),
+        )
+    if "index.lock" in lower:
+        stale_ok = bool(repo_path and has_index_lock(repo_path) and not is_git_process_running())
+        return GitFailureDiagnosis(
+            kind="stale_index_lock",
+            headline="A Git lock file (.git/index.lock) is blocking this repository.",
+            details=details,
+            target_path=str(_resolve_git_dir(repo_path) / "index.lock") if repo_path else ".git/index.lock",
+            can_clear_stale_lock=stale_ok,
+        )
+    if "does not have a commit checked out" in lower or "adding embedded git repository" in lower:
+        sub = _extract_embedded_repo_from_stderr(details, selected_files)
+        label = f"'{sub}'" if sub else "an embedded subfolder"
+        return GitFailureDiagnosis(
+            kind="embedded_git",
+            headline=f"Subfolder {label} has its own nested .git folder and cannot be staged directly.",
+            details=details,
+            target_path=sub,
+        )
+    if (
+        "unable to index file" in lower
+        or "the process cannot access the file" in lower
+        or ("permission denied" in lower and "push" not in lower and "authentication" not in lower)
+    ):
+        locked = _extract_locked_file_from_stderr(details, selected_files)
+        label = f"'{locked}'" if locked else "the locked file"
+        return GitFailureDiagnosis(
+            kind="locked_file",
+            headline=f"Close {label} in other apps, or skip it and commit everything else.",
+            details=details,
+            target_path=locked,
+        )
+    if isinstance(error, GitNonFastForwardError) or any(
+        p in lower for p in ("non-fast-forward", "fetch first", "newer commits")
+    ):
+        return GitFailureDiagnosis(
+            kind="non_fast_forward",
+            headline="GitHub has newer commits that aren't in your local branch yet.",
+            details=details,
+        )
+    if "workflow" in lower and ("scope" in lower or "workflows/" in lower):
+        return GitFailureDiagnosis(
+            kind="workflow_scope",
+            headline="Updating `.github/workflows/` requires a token with the `workflow` permission.",
+            details=details,
+        )
+    if isinstance(error, GitPermissionError) or "do not have write permission" in lower:
+        return GitFailureDiagnosis(
+            kind="permission_denied",
+            headline="Your GitHub account does not have write permission to this repository.",
+            details=details,
+        )
+    if isinstance(error, GitAuthError) or "authentication failed" in lower:
+        return GitFailureDiagnosis(
+            kind="auth",
+            headline="GitHub authentication failed. Reconnect your account or check token permissions.",
+            details=details,
+        )
+    return GitFailureDiagnosis(
+        kind="generic",
+        headline=details.splitlines()[0] if details else "Git operation failed.",
+        details=details,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public Operations
 # ---------------------------------------------------------------------------
@@ -419,6 +873,15 @@ def diagnose_repository_directory(repo_path: Path) -> tuple[bool, bool, bool, st
         has_git_entry = (repo_path / ".git").exists()
     except OSError as exc:
         return True, False, True, redact_secrets(f"Folder .git entry cannot be read: {exc}")
+
+    dubious, dub_err = has_dubious_ownership(repo_path)
+    if dubious:
+        return (
+            True,
+            False,
+            False,
+            f"Git ownership check blocked this folder (safe.directory required): {dub_err}",
+        )
 
     if is_git_repository(repo_path):
         return True, True, False, ""
@@ -570,6 +1033,7 @@ def resolve_commit_identity_args(
     repo_path: Path,
     fallback_name: str = "",
     fallback_email: str = "",
+    github_user_id: int | None = None,
 ) -> list[str]:
     """Return `-c user.name=...` / `-c user.email=...` args when git author config is unset."""
     name, email = get_git_user_identity(repo_path)
@@ -585,7 +1049,12 @@ def resolve_commit_identity_args(
         if fallback_email.strip():
             chosen_email = fallback_email.strip()
         elif fallback_name.strip():
-            chosen_email = f"{fallback_name.strip()}@users.noreply.github.com"
+            clean_u = fallback_name.strip()
+            chosen_email = (
+                f"{github_user_id}+{clean_u}@users.noreply.github.com"
+                if github_user_id
+                else f"{clean_u}@users.noreply.github.com"
+            )
         else:
             chosen_email = f"{name_for_email}@users.noreply.github.com"
         args.extend(["-c", f"user.email={chosen_email}"])
@@ -593,13 +1062,43 @@ def resolve_commit_identity_args(
 
 
 def set_local_git_identity(repo_path: Path, name: str, email: str) -> None:
-    """Set repo-local user.name and user.email when global Git config is missing."""
+    """Set repo-local user.name and user.email when Git config is missing."""
     if name.strip():
         res = _run_git(repo_path, ["config", "user.name", name.strip()], check_repo=True, timeout=3.0)
-        _handle_git_error(res, "git config user.name")
+        _handle_git_error(res, "git config user.name", repo_path=repo_path)
     if email.strip():
         res = _run_git(repo_path, ["config", "user.email", email.strip()], check_repo=True, timeout=3.0)
-        _handle_git_error(res, "git config user.email")
+        _handle_git_error(res, "git config user.email", repo_path=repo_path)
+
+
+def ensure_local_git_identity(
+    repo_path: Path,
+    fallback_name: str = "",
+    fallback_email: str = "",
+    github_user_id: int | None = None,
+) -> tuple[str, str]:
+    """Ensure local repo `user.name` and `user.email` exist before committing.
+
+    When either field is missing and a connected GitHub identity is supplied, persists
+    repo-local config values (`git config user.name` / `git config user.email`) so commits
+    never fail with "Author identity unknown".
+    """
+    cur_name, cur_email = get_git_user_identity(repo_path)
+    clean_fallback = fallback_name.strip()
+    if not cur_name and clean_fallback:
+        set_local_git_identity(repo_path, clean_fallback, "")
+        cur_name = clean_fallback
+
+    if not cur_email and (fallback_email.strip() or clean_fallback):
+        chosen_email = fallback_email.strip() or (
+            f"{github_user_id}+{clean_fallback}@users.noreply.github.com"
+            if github_user_id
+            else f"{clean_fallback}@users.noreply.github.com"
+        )
+        set_local_git_identity(repo_path, "", chosen_email)
+        cur_email = chosen_email
+
+    return cur_name, cur_email
 
 
 def get_log(repo_path: Path, max_count: int = 50) -> list[CommitRecord]:
@@ -884,10 +1383,12 @@ def get_changed_files(repo_path: Path) -> list[tuple[str, str]]:
     """Return list of (status_code, relative_path) for all modified/untracked files."""
     result = _run_git(
         repo_path,
-        ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+        ["status", "--porcelain=v1", "-uall"],
         check_repo=True,
     )
     if result.returncode != 0:
+        if "dubious ownership" in result.stderr.lower():
+            _handle_git_error(result, "git status", repo_path=repo_path)
         return []
 
     changes: list[tuple[str, str]] = []
@@ -896,8 +1397,84 @@ def get_changed_files(repo_path: Path) -> list[tuple[str, str]]:
             continue
         status = line[:2].strip()
         filepath, _old_path = _parse_porcelain_path(line[3:])
-        changes.append((status, filepath))
+        changes.append((status, normalize_repo_relative_path(filepath)))
     return changes
+
+
+def unstage_all_safely(repo_path: Path) -> None:
+    """Reset the index cleanly without ever calling `git reset` on an unborn HEAD."""
+    head_chk = _run_git(repo_path, ["rev-parse", "--verify", "HEAD"], check_repo=False, timeout=3.0)
+    if head_chk.returncode == 0:
+        _run_git(repo_path, ["reset", "-q", "HEAD", "--"], check_repo=False, timeout=5.0)
+        return
+
+    cached_chk = _run_git(
+        repo_path,
+        ["diff", "--cached", "--name-only"],
+        check_repo=False,
+        timeout=3.0,
+    )
+    if cached_chk.returncode == 0 and cached_chk.stdout.strip():
+        _run_git(
+            repo_path,
+            ["rm", "--cached", "-q", "-r", "--ignore-unmatch", "--", "."],
+            check_repo=False,
+            timeout=5.0,
+        )
+
+
+def stage_files(
+    repo_path: Path,
+    paths: Sequence[str],
+    git_version: tuple[int, int, int] | None = None,
+) -> list[str]:
+    """Stage normalized repo-relative paths safely on Windows.
+
+    Uses `git --literal-pathspecs -c core.longpaths=true -c core.quotepath=false
+    add --pathspec-from-file=- --pathspec-file-nul` (NO trailing `--`) on Git >= 2.25,
+    and falls back to 50-path chunked `git --literal-pathspecs ... add -- <batch>`
+    on older Git releases.
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = normalize_repo_relative_path(raw)
+        if not norm:
+            continue
+        try:
+            resolve_safe_subpath(repo_path, norm)
+        except ValueError as exc:
+            raise GitError(str(exc)) from exc
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+
+    if not normalized:
+        return []
+
+    ver = git_version if git_version is not None else get_git_version()
+    if ver >= (2, 25, 0):
+        nul_payload = b"\0".join(p.encode("utf-8") for p in normalized) + b"\0"
+        add_res = _run_git(
+            repo_path,
+            ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            check_repo=True,
+            timeout=30.0,
+            input_bytes=nul_payload,
+        )
+        _handle_git_error(add_res, "git add", repo_path=repo_path, selected_files=normalized)
+    else:
+        for idx in range(0, len(normalized), _STAGE_BATCH_SIZE):
+            batch = normalized[idx : idx + _STAGE_BATCH_SIZE]
+            add_res = _run_git(
+                repo_path,
+                ["--literal-pathspecs", "add", "--", *batch],
+                check_repo=True,
+                timeout=30.0,
+            )
+            _handle_git_error(add_res, "git add", repo_path=repo_path, selected_files=batch)
+
+    return normalized
 
 
 def selective_stage_and_commit(
@@ -906,14 +1483,16 @@ def selective_stage_and_commit(
     selected_files: list[str] | tuple[str, ...],
     author_name: str = "",
     author_email: str = "",
+    github_user_id: int | None = None,
 ) -> str:
     """Stage ONLY the user-selected files and create a single commit.
 
     1. Validates commit message is not empty.
-    2. Rechecks repository state to ensure selected files haven't changed.
-    3. Resets index so only chosen files will be staged.
-    4. Stages explicitly the selected files (including deletions, spaces, renames).
-    5. Ensures author identity via `-c user.name=... -c user.email=...` fallback if unset.
+    2. Reconciles selected paths against live `git status` & filesystem (auto-skipping
+       untracked Office/OS lock junk and vanished untracked entries while keeping tracked deletions).
+    3. Unstages index safely without calling `git reset` on unborn HEAD.
+    4. Stages via `stage_files` (literal pathspecs + longpaths + NUL stdin).
+    5. Auto-fills missing local repo `user.name`/`user.email` when connected GitHub info exists.
     6. Creates exactly one commit and returns new commit SHA.
     """
     clean_msg = message.strip()
@@ -923,78 +1502,100 @@ def selective_stage_and_commit(
     if not selected_files:
         raise GitError("No files selected for commit.")
 
-    # Recheck repository state immediately before staging (capturing rename sources if staged)
     status_res = _run_git(
         repo_path,
-        ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"],
+        ["status", "--porcelain=v1", "-uall"],
         check_repo=True,
     )
-    current_filepaths: set[str] = set()
+    _handle_git_error(status_res, "git status", repo_path=repo_path)
+
+    status_by_path: dict[str, str] = {}
     rename_sources: dict[str, str] = {}
     for line in status_res.stdout.splitlines():
         if len(line) < 4:
             continue
+        st = line[:2].strip()
         new_p, old_p = _parse_porcelain_path(line[3:])
-        current_filepaths.add(new_p)
+        norm_new = normalize_repo_relative_path(new_p)
+        status_by_path[norm_new] = st
         if old_p:
-            rename_sources[new_p] = old_p
+            rename_sources[norm_new] = normalize_repo_relative_path(old_p)
 
-    for sf in selected_files:
-        try:
-            resolve_safe_subpath(repo_path, sf)
-        except ValueError as e:
-            raise GitError(str(e)) from e
-        if sf not in current_filepaths:
-            raise GitWorkingTreeChangedError(
-                f"Repository changed since you selected the files. '{sf}' is no longer modified."
-            )
-
-    # Unstage any previously staged files so index contains strictly selected files
-    head_chk = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=False, timeout=3.0)
-    if head_chk.returncode == 0:
-        _run_git(repo_path, ["reset", "HEAD", "--"], check_repo=False, timeout=5.0)
-    else:
-        _run_git(
-            repo_path,
-            ["rm", "--cached", "-r", "--ignore-unmatch", "."],
-            check_repo=False,
-            timeout=5.0,
-        )
-
-    # Build path list preserving rename source deletions when needed
     paths_to_stage: list[str] = []
     seen_paths: set[str] = set()
+    vanished_or_missing: list[str] = []
+    skipped_transient: list[str] = []
+
     for sf in selected_files:
-        if sf not in seen_paths:
-            paths_to_stage.append(sf)
-            seen_paths.add(sf)
-        old_src = rename_sources.get(sf)
+        norm_sf = normalize_repo_relative_path(sf)
+        if not norm_sf:
+            continue
+        try:
+            resolve_safe_subpath(repo_path, norm_sf)
+        except ValueError as e:
+            raise GitError(str(e)) from e
+
+        file_status = status_by_path.get(norm_sf)
+        if file_status is None:
+            if is_transient_lock_or_junk_file(norm_sf):
+                skipped_transient.append(norm_sf)
+                continue
+            vanished_or_missing.append(norm_sf)
+            continue
+
+        # Skip untracked Office/OS lock files cleanly
+        if file_status == "??" and is_transient_lock_or_junk_file(norm_sf):
+            skipped_transient.append(norm_sf)
+            continue
+
+        # Drop vanished untracked files while preserving tracked deletions ('D')
+        if file_status == "??" and not (repo_path / norm_sf).exists():
+            vanished_or_missing.append(norm_sf)
+            continue
+
+        if norm_sf not in seen_paths:
+            paths_to_stage.append(norm_sf)
+            seen_paths.add(norm_sf)
+        old_src = rename_sources.get(norm_sf)
         if old_src and old_src not in seen_paths:
             paths_to_stage.append(old_src)
             seen_paths.add(old_src)
 
-    # Stage ONLY the selected files (git add -- handles deletions, spaces, untracked, modified)
-    add_result = _run_git(repo_path, ["add", "--", *paths_to_stage], check_repo=True, timeout=15.0)
-    _handle_git_error(add_result, "git add")
+    if not paths_to_stage:
+        if vanished_or_missing:
+            raise GitWorkingTreeChangedError(
+                f"Repository changed since you selected the files. '{vanished_or_missing[0]}' is no longer modified."
+            )
+        raise GitError(
+            "Only temporary lock/system files were selected and were automatically skipped."
+        )
 
+    unstage_all_safely(repo_path)
+    stage_files(repo_path, paths_to_stage)
+
+    ensure_local_git_identity(
+        repo_path,
+        fallback_name=author_name,
+        fallback_email=author_email,
+        github_user_id=github_user_id,
+    )
     identity_args = resolve_commit_identity_args(
         repo_path,
         fallback_name=author_name,
         fallback_email=author_email,
+        github_user_id=github_user_id,
     )
 
-    # Create exactly ONE commit
     commit_result = _run_git(
         repo_path,
         [*identity_args, "commit", "-m", clean_msg],
         check_repo=True,
         timeout=15.0,
     )
-    _handle_git_error(commit_result, "git commit")
+    _handle_git_error(commit_result, "git commit", repo_path=repo_path, selected_files=paths_to_stage)
 
-    # Get new commit SHA
     hash_result = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=True, timeout=5.0)
-    _handle_git_error(hash_result, "git rev-parse HEAD")
+    _handle_git_error(hash_result, "git rev-parse HEAD", repo_path=repo_path)
 
     return hash_result.stdout.strip()
 
@@ -1006,16 +1607,9 @@ def commit(
     push_after: bool = False,
     author_name: str = "",
     author_email: str = "",
+    github_user_id: int | None = None,
 ) -> str:
-    """Commit specified files or all current changes (tracked and untracked).
-
-    Args:
-        repo_path: Path to the repository.
-        message: Commit message.
-        files: Optional list of relative file paths to stage. If None, stages all (-A).
-        push_after: Whether to push to remote after committing.
-        author_name: Fallback Git author name if git config user.name is unset.
-        author_email: Fallback Git author email if git config user.email is unset.
+    """Commit specified files or all current non-transient changes.
 
     Returns the new commit hash.
     """
@@ -1030,21 +1624,45 @@ def commit(
             files,
             author_name=author_name,
             author_email=author_email,
+            github_user_id=github_user_id,
         )
     else:
-        add_result = _run_git(repo_path, ["add", "-A"])
-        _handle_git_error(add_result, "git add")
+        changes = get_changed_files(repo_path)
+        stage_candidates = [
+            fp
+            for st, fp in changes
+            if not (st == "??" and is_transient_lock_or_junk_file(fp))
+            and not (st == "??" and not (repo_path / fp).exists())
+        ]
+        if stage_candidates:
+            stage_files(repo_path, stage_candidates)
+        else:
+            cached = _run_git(repo_path, ["diff", "--cached", "--name-only"], check_repo=True, timeout=5.0)
+            if not cached.stdout.strip():
+                raise GitError("No commit-ready changes found (temporary lock/system files were skipped).")
 
+        ensure_local_git_identity(
+            repo_path,
+            fallback_name=author_name,
+            fallback_email=author_email,
+            github_user_id=github_user_id,
+        )
         identity_args = resolve_commit_identity_args(
             repo_path,
             fallback_name=author_name,
             fallback_email=author_email,
+            github_user_id=github_user_id,
         )
-        commit_result = _run_git(repo_path, [*identity_args, "commit", "-m", clean_msg])
-        _handle_git_error(commit_result, "git commit")
+        commit_result = _run_git(
+            repo_path,
+            [*identity_args, "commit", "-m", clean_msg],
+            check_repo=True,
+            timeout=15.0,
+        )
+        _handle_git_error(commit_result, "git commit", repo_path=repo_path)
 
-        hash_result = _run_git(repo_path, ["rev-parse", "HEAD"])
-        _handle_git_error(hash_result, "git rev-parse")
+        hash_result = _run_git(repo_path, ["rev-parse", "HEAD"], check_repo=True, timeout=5.0)
+        _handle_git_error(hash_result, "git rev-parse", repo_path=repo_path)
         new_hash = hash_result.stdout.strip()
 
     if push_after:
@@ -1613,6 +2231,14 @@ def perform_preflight(repo_path: Path) -> PreflightCheckResult:
             is_valid_repo=False,
             is_ready=False,
             blocker_reason=f"{git_msg} Download Git from https://git-scm.com/download/win",
+        )
+
+    dubious, dub_err = has_dubious_ownership(repo_path)
+    if dubious:
+        return PreflightCheckResult(
+            is_valid_repo=False,
+            is_ready=False,
+            blocker_reason=f"Git flagged this folder as untrusted (dubious ownership): {dub_err}",
         )
 
     if not is_git_repository(repo_path):
