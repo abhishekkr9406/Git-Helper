@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/abhishekkr9406/Git-Helper/security/advisories/new
+    about: Please report security issues privately through GitHub Security Advisories instead of a public issue.

@@ -1,0 +1,40 @@
+name: Feature Request
+description: Suggest an improvement, usability tweak, or workflow enhancement for GitHelper.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us what workflow would make GitHelper safer or easier to use without adding unnecessary complexity or bloat.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Need
+      description: What task is currently difficult or confusing when saving projects to GitHub?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested Solution
+      description: Describe how you envision this working inside GitHelper.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Repositories / Git Operations
+        - Version History
+        - Reminders & Custom Triggers
+        - Crash Recovery
+        - GitHub Account / Authentication
+        - Settings, Updates & Themes
+        - Documentation / Installer
+    validations:
+      required: false

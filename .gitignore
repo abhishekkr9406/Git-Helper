@@ -20,8 +20,9 @@ env/
 *.swo
 *~
 
-# Testing
+# Testing & linters
 .pytest_cache/
+.ruff_cache/
 htmlcov/
 .coverage
 .coverage.*
@@ -29,6 +30,11 @@ coverage.xml
 
 # Type checking
 .mypy_cache/
+
+# Temp & backup files
+*.tmp
+*.bak
+*.orig
 
 # OS
 Thumbs.db

@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="description" content="GitHelper for Windows — Download the latest installer, standalone EXE, portable ZIP, SHA-256 checksums, and all historical releases." />
+  <title>GitHelper — Downloads &amp; All Releases</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --bg-elev: #111827;
+      --bg-card: #162033;
+      --border: #27364f;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #0ea5e9;
+      --accent-hover: #0284c7;
+      --accent-soft: rgba(14, 165, 233, 0.14);
+      --success: #22c55e;
+      --success-soft: rgba(34, 197, 94, 0.14);
+      --warning: #f59e0b;
+      --warning-soft: rgba(245, 158, 11, 0.14);
+      --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+      --radius: 12px;
+      --font: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+      --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --success: #15803d;
+      --success-soft: rgba(21, 128, 61, 0.1);
+      --warning: #b45309;
+      --warning-soft: rgba(180, 83, 9, 0.1);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      width: min(1140px, 100% - 2rem);
+      margin-inline: auto;
+    }
+
+    header.topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.85rem 0;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.7rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      color: var(--text);
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #0284c7, #38bdf8);
+      display: grid;
+      place-items: center;
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 1rem;
+      flex-shrink: 0;
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      color: var(--text-muted);
+      font-size: 0.92rem;
+      font-weight: 500;
+      padding: 0.4rem 0.65rem;
+      border-radius: 8px;
+    }
+
+    .nav-link:hover {
+      color: var(--text);
+      background: var(--accent-soft);
+      text-decoration: none;
+    }
+
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 0.4rem 0.85rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .theme-btn:hover { border-color: var(--accent); }
+
+    section { padding: 2.25rem 0; }
+
+    .hero-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 2rem;
+      box-shadow: var(--shadow);
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+      gap: 1.75rem;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .hero-card { grid-template-columns: 1fr; padding: 1.4rem; }
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.9rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.25rem 0.7rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+    }
+
+    .pill.latest {
+      background: var(--success-soft);
+      border-color: color-mix(in srgb, var(--success) 45%, transparent);
+      color: var(--success);
+    }
+
+    h1 {
+      margin: 0 0 0.65rem;
+      font-size: clamp(1.75rem, 3.2vw, 2.35rem);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+
+    .lead {
+      margin: 0 0 1.25rem;
+      color: var(--text-muted);
+      font-size: 1.02rem;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.7rem;
+      margin-bottom: 0.9rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      padding: 0.72rem 1.15rem;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.94rem;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .btn:hover {
+      border-color: var(--accent);
+      text-decoration: none;
+      transform: translateY(-1px);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #ffffff;
+    }
+
+    .btn-sm {
+      padding: 0.42rem 0.75rem;
+      font-size: 0.84rem;
+      border-radius: 8px;
+    }
+
+    .notes-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.15rem;
+      max-height: 290px;
+      overflow: auto;
+    }
+
+    .notes-box h2 {
+      margin: 0 0 0.55rem;
+      font-size: 0.95rem;
+      color: var(--text);
+    }
+
+    .notes-pre {
+      margin: 0;
+      white-space: pre-wrap;
+      font-family: var(--font);
+      font-size: 0.88rem;
+      color: var(--text-muted);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1.15rem;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.45rem;
+    }
+
+    .muted { color: var(--text-muted); font-size: 0.92rem; }
+
+    .status-banner {
+      display: none;
+      margin-bottom: 1rem;
+      padding: 0.85rem 1.1rem;
+      border-radius: var(--radius);
+      border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+      background: var(--warning-soft);
+      font-size: 0.92rem;
+    }
+
+    .status-banner.visible { display: block; }
+
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+      gap: 1rem;
+    }
+
+    .shot-card {
+      margin: 0;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .shot-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-2px);
+    }
+
+    .shot-card img {
+      width: 100%;
+      aspect-ratio: 1020 / 740;
+      object-fit: cover;
+      object-position: top;
+      display: block;
+      background: #0f172a;
+    }
+
+    .shot-card figcaption {
+      padding: 0.65rem 0.85rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      border-top: 1px solid var(--border);
+    }
+
+    .release-list {
+      display: grid;
+      gap: 1rem;
+    }
+
+    .release-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.25rem;
+    }
+
+    .release-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.6rem;
+    }
+
+    .release-title {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+
+    .release-meta {
+      color: var(--text-muted);
+      font-size: 0.88rem;
+    }
+
+    .release-summary {
+      margin: 0 0 0.9rem;
+      color: var(--text-muted);
+      font-size: 0.92rem;
+      white-space: pre-wrap;
+    }
+
+    .asset-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    table.asset-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.89rem;
+      background: var(--bg-elev);
+    }
+
+    table.asset-table th,
+    table.asset-table td {
+      padding: 0.6rem 0.8rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    table.asset-table tr:last-child td { border-bottom: none; }
+    table.asset-table th { color: var(--text-muted); font-weight: 600; font-size: 0.82rem; }
+    code { font-family: var(--mono); font-size: 0.86em; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2rem 0 2.5rem;
+      margin-top: 1.5rem;
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 1.15rem;
+      flex-wrap: wrap;
+    }
+
+    dialog#lightbox {
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--bg-card);
+      color: var(--text);
+      max-width: min(92vw, 1080px);
+      box-shadow: var(--shadow);
+    }
+
+    dialog#lightbox::backdrop { background: rgba(2, 6, 23, 0.78); }
+    .lightbox-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.7rem 1rem;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .lightbox-img {
+      display: block;
+      max-width: 100%;
+      max-height: 82vh;
+      object-fit: contain;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="https://github.com/abhishekkr9406/Git-Helper">
+        <span class="brand-mark" aria-hidden="true">G</span>
+        <span>GitHelper Downloads</span>
+      </a>
+      <nav class="nav-actions" aria-label="Primary navigation">
+        <a class="nav-link" href="#latest">Latest</a>
+        <a class="nav-link" href="#screenshots">Screenshots</a>
+        <a class="nav-link" href="#releases">All Versions</a>
+        <a class="nav-link" href="https://github.com/abhishekkr9406/Git-Helper">GitHub Repo</a>
+        <button id="themeToggle" class="theme-btn" type="button" aria-pressed="false">Light Theme</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="latest" aria-labelledby="heroHeading">
+      <div class="hero-card">
+        <div>
+          <div class="pill-row">
+            <span id="heroBadge" class="pill latest">Latest: v1.1.1</span>
+            <span id="heroDate" class="pill">Windows 10 / 11 (x64)</span>
+            <span class="pill">LGPL-3.0-or-later</span>
+          </div>
+          <h1 id="heroHeading">GitHelper for Windows</h1>
+          <p class="lead">
+            Safe, local-first tray companion to select changed files, update from remote, manage forks, and push cleanly to GitHub without touching a terminal.
+          </p>
+          <div class="cta-row">
+            <a id="ctaInstaller" class="btn btn-primary" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Setup-v1.1.1.exe">Download Installer (.exe)</a>
+            <a id="ctaStandalone" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper.exe">Standalone GitHelper.exe</a>
+            <a id="ctaPortable" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/GitHelper-Portable-v1.1.1-win64.zip">Portable .zip</a>
+            <a id="ctaChecksums" class="btn" href="https://github.com/abhishekkr9406/Git-Helper/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>
+          </div>
+          <p class="muted" id="heroMeta">
+            Loading live release metadata from GitHub Releases…
+          </p>
+        </div>
+
+        <aside class="notes-box" aria-label="Latest release highlights">
+          <h2 id="heroNotesTitle">Release Notes (v1.1.1)</h2>
+          <pre id="heroNotes" class="notes-pre">- Seamless in-place Windows installer upgrades (zero file-lock prompts or duplicate shortcuts).
+- Built-in Settings → General → Software Updates check &amp; opt-in silent auto-update.
+- Mandatory SHA256SUMS.txt verification and active-work deferral before applying updates.
+- Resilient startup handling for moved, deleted, non-Git, or damaged folders.</pre>
+        </aside>
+      </div>
+    </section>
+
+    <section id="screenshots" aria-labelledby="shotsHeading">
+      <div class="section-head">
+        <div>
+          <h2 id="shotsHeading">Screenshots (v1.1.1)</h2>
+          <p class="muted">Click any screen to inspect full resolution.</p>
+        </div>
+      </div>
+      <div class="gallery-grid" id="galleryGrid">
+        <figure class="shot-card" tabindex="0" data-title="Repositories, File Selection &amp; Forks" data-src="screenshots/repositories.png">
+          <img src="screenshots/repositories.png" alt="GitHelper Repositories view showing forked badge, Update / Pull, Files to Save, and Commit & Push" loading="lazy" />
+          <figcaption>Repositories, Forks &amp; File Staging</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Version History &amp; Non-Destructive Export" data-src="screenshots/versions.png">
+          <img src="screenshots/versions.png" alt="GitHelper Versions History view showing commit hashes, status, tags, and Export Copy to Folder" loading="lazy" />
+          <figcaption>Version History &amp; Safe Export</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="1-Click Guided GitHub Connect" data-src="screenshots/connect-github.png">
+          <img src="screenshots/connect-github.png" alt="Connect GitHub dialog with built-in visual guide and simple or fine-grained token support" loading="lazy" />
+          <figcaption>Guided Token Connect Dialog</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Smart Reminders, Quiet Hours &amp; Custom Triggers" data-src="screenshots/reminders.png">
+          <img src="screenshots/reminders.png" alt="GitHelper Reminders screen with toggle switches, aligned Sensitivity slider, Quiet Hours, and Custom Triggers" loading="lazy" />
+          <figcaption>Reminders, Quiet Hours &amp; Custom Triggers</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Crash Recovery &amp; Optional Recuva Add-on" data-src="screenshots/recovery.png">
+          <img src="screenshots/recovery.png" alt="GitHelper Recovery screen with snapshot table and optional Recuva deep recovery card" loading="lazy" />
+          <figcaption>Recovery &amp; Recuva Add-on</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Settings → General &amp; Software Updates" data-src="screenshots/settings-general.png">
+          <img src="screenshots/settings-general.png" alt="GitHelper General Settings with Windows autostart toggle and Software Updates section" loading="lazy" />
+          <figcaption>Settings → General &amp; Updates</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Settings → 5 Live Accessibility Themes" data-src="screenshots/settings-appearance.png">
+          <img src="screenshots/settings-appearance.png" alt="GitHelper Appearance Settings with Dark, Light, Midnight, High Contrast Dark, and High Contrast Light themes" loading="lazy" />
+          <figcaption>Settings → 5 Live Themes</figcaption>
+        </figure>
+        <figure class="shot-card" tabindex="0" data-title="Settings → Global GitHub Account" data-src="screenshots/settings-account.png">
+          <img src="screenshots/settings-account.png" alt="GitHelper Account Settings showing connected global GitHub account and standalone badge" loading="lazy" />
+          <figcaption>Settings → Global GitHub Account</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="releases" aria-labelledby="releasesHeading">
+      <div class="section-head">
+        <div>
+          <h2 id="releasesHeading">All Releases Archive</h2>
+          <p class="muted">Live release feed synced directly from GitHub Releases (binaries + SHA-256 verification).</p>
+        </div>
+        <a class="btn btn-sm" href="https://github.com/abhishekkr9406/Git-Helper/releases">Open on GitHub Releases ↗</a>
+      </div>
+
+      <div id="apiNotice" class="status-banner" role="status"></div>
+      <div id="releaseList" class="release-list"></div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong>GitHelper</strong> &copy; 2026 Abhishek Kumar &middot; Licensed under <code>LGPL-3.0-or-later</code>
+      </div>
+      <nav class="footer-links" aria-label="Footer links">
+        <a href="https://github.com/abhishekkr9406/Git-Helper/blob/main/SECURITY.md">Security Policy</a>
+        <a href="https://github.com/abhishekkr9406/Git-Helper/blob/main/LICENSE">License (LGPL-3.0)</a>
+        <a href="https://github.com/abhishekkr9406/Git-Helper/blob/main/THIRD_PARTY_LICENSES.md">Third-Party Licenses</a>
+        <a href="https://github.com/abhishekkr9406/Git-Helper/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/abhishekkr9406/Git-Helper">Source Repository</a>
+      </nav>
+    </div>
+  </footer>
+
+  <dialog id="lightbox">
+    <div class="lightbox-bar">
+      <span id="lightboxTitle">Screenshot Preview</span>
+      <button id="lightboxClose" class="theme-btn" type="button">Close</button>
+    </div>
+    <img id="lightboxImg" class="lightbox-img" alt="" />
+  </dialog>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const OWNER = "abhishekkr9406";
+      const REPO = "Git-Helper";
+      const RELEASES_API = "https://api.github.com/repos/abhishekkr9406/Git-Helper/releases?per_page=30";
+      const RELEASES_WEB = "https://github.com/abhishekkr9406/Git-Helper/releases";
+
+      const FALLBACK_RELEASES = [
+        {
+          tag_name: "v1.1.1",
+          name: "GitHelper v1.1.1",
+          published_at: "2026-12-25T00:00:00Z",
+          html_url: RELEASES_WEB + "/tag/v1.1.1",
+          body: "Seamless in-place Windows upgrades, built-in SHA-256 updater with opt-in silent auto-update, and resilient startup handling for moved/missing/non-Git folders.",
+          assets: [
+            { name: "GitHelper-Setup-v1.1.1.exe", size: 55664067, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.1/GitHelper-Setup-v1.1.1.exe" },
+            { name: "GitHelper.exe", size: 54236453, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.1/GitHelper.exe" },
+            { name: "GitHelper-Portable-v1.1.1-win64.zip", size: 53643042, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.1/GitHelper-Portable-v1.1.1-win64.zip" },
+            { name: "SHA256SUMS.txt", size: 281, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.1/SHA256SUMS.txt" }
+          ]
+        },
+        {
+          tag_name: "v1.1.0",
+          name: "GitHelper v1.1.0",
+          published_at: "2026-12-24T00:00:00Z",
+          html_url: RELEASES_WEB + "/tag/v1.1.0",
+          body: "Simple Classic & Fine-Grained PAT support, visual guided token connect, optional Device Flow, full Forked repo workflows, 5 live themes, and ToggleSwitch UI controls.",
+          assets: [
+            { name: "GitHelper-Setup-v1.1.0.exe", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.0/GitHelper-Setup-v1.1.0.exe" },
+            { name: "GitHelper.exe", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.0/GitHelper.exe" },
+            { name: "GitHelper-Portable-v1.1.0-win64.zip", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.0/GitHelper-Portable-v1.1.0-win64.zip" },
+            { name: "SHA256SUMS.txt", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.1.0/SHA256SUMS.txt" }
+          ]
+        },
+        {
+          tag_name: "v1.0.0",
+          name: "GitHelper v1.0.0",
+          published_at: "2026-12-22T00:00:00Z",
+          html_url: RELEASES_WEB + "/tag/v1.0.0",
+          body: "Initial production release featuring tray workflows, Version History & safe export, Sensitivity slider, overnight Quiet Hours, Custom Triggers, and optional Recuva add-on.",
+          assets: [
+            { name: "GitHelper-Setup-v1.0.0.exe", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.0.0/GitHelper-Setup-v1.0.0.exe" },
+            { name: "GitHelper.exe", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.0.0/GitHelper.exe" },
+            { name: "GitHelper-Portable-v1.0.0-win64.zip", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.0.0/GitHelper-Portable-v1.0.0-win64.zip" },
+            { name: "SHA256SUMS.txt", size: null, download_count: null, browser_download_url: RELEASES_WEB + "/download/v1.0.0/SHA256SUMS.txt" }
+          ]
+        }
+      ];
+
+      function safeGitHubUrl(raw) {
+        try {
+          const parsed = new URL(String(raw || ""));
+          if (parsed.protocol !== "https:") return null;
+          if (
+            parsed.hostname === "github.com" ||
+            parsed.hostname.endsWith(".githubusercontent.com")
+          ) {
+            return parsed.href;
+          }
+        } catch (_) {
+          return null;
+        }
+        return null;
+      }
+
+      function formatBytes(bytes) {
+        if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
+        if (bytes < 1024) return bytes + " B";
+        const mb = bytes / (1024 * 1024);
+        if (mb >= 1) return mb.toFixed(1) + " MB";
+        return Math.round(bytes / 1024) + " KB";
+      }
+
+      function formatDate(iso) {
+        if (!iso) return "—";
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return "—";
+        return d.toISOString().slice(0, 10);
+      }
+
+      function applyTheme(theme) {
+        const clean = theme === "light" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", clean);
+        const btn = document.getElementById("themeToggle");
+        if (btn) {
+          btn.textContent = clean === "dark" ? "Light Theme" : "Dark Theme";
+          btn.setAttribute("aria-pressed", clean === "light" ? "true" : "false");
+        }
+        try { localStorage.setItem("githelper_portal_theme", clean); } catch (_) {}
+      }
+
+      function initTheme() {
+        let saved = null;
+        try { saved = localStorage.getItem("githelper_portal_theme"); } catch (_) {}
+        if (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          saved = "light";
+        }
+        applyTheme(saved || "dark");
+        const btn = document.getElementById("themeToggle");
+        if (btn) {
+          btn.addEventListener("click", function () {
+            const current = document.documentElement.getAttribute("data-theme");
+            applyTheme(current === "dark" ? "light" : "dark");
+          });
+        }
+      }
+
+      function initLightbox() {
+        const dlg = document.getElementById("lightbox");
+        const img = document.getElementById("lightboxImg");
+        const title = document.getElementById("lightboxTitle");
+        const closeBtn = document.getElementById("lightboxClose");
+        const cards = document.querySelectorAll(".shot-card");
+
+        function openShot(card) {
+          const src = card.getAttribute("data-src");
+          const caption = card.getAttribute("data-title") || "Screenshot Preview";
+          if (!src || !dlg || !img || !title) return;
+          img.src = src;
+          img.alt = caption;
+          title.textContent = caption;
+          dlg.showModal();
+        }
+
+        cards.forEach(function (card) {
+          card.addEventListener("click", function () { openShot(card); });
+          card.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              openShot(card);
+            }
+          });
+        });
+
+        if (closeBtn && dlg) {
+          closeBtn.addEventListener("click", function () { dlg.close(); });
+          dlg.addEventListener("click", function (ev) {
+            if (ev.target === dlg) dlg.close();
+          });
+        }
+      }
+
+      function updateHero(latest, live) {
+        if (!latest) return;
+        const tag = latest.tag_name || "v1.1.1";
+        const assets = Array.isArray(latest.assets) ? latest.assets : [];
+        const findAsset = function (fn) { return assets.find(fn); };
+
+        const installer = findAsset(function (a) { return /githelper-setup-.*\.exe$/i.test(a.name || ""); });
+        const standalone = findAsset(function (a) { return /^githelper\.exe$/i.test(a.name || ""); });
+        const portable = findAsset(function (a) { return /githelper-portable-.*\.zip$/i.test(a.name || ""); });
+        const checksums = findAsset(function (a) { return /^sha256sums\.txt$/i.test(a.name || ""); });
+
+        const badge = document.getElementById("heroBadge");
+        const dateEl = document.getElementById("heroDate");
+        const notesTitle = document.getElementById("heroNotesTitle");
+        const notesEl = document.getElementById("heroNotes");
+        const metaEl = document.getElementById("heroMeta");
+
+        if (badge) badge.textContent = "Latest: " + tag;
+        if (dateEl) dateEl.textContent = "Released " + formatDate(latest.published_at) + " · Win10/11 x64";
+        if (notesTitle) notesTitle.textContent = "Release Notes (" + tag + ")";
+        if (notesEl && latest.body) notesEl.textContent = latest.body;
+
+        const wireLink = function (id, asset) {
+          const el = document.getElementById(id);
+          if (!el || !asset) return;
+          const url = safeGitHubUrl(asset.browser_download_url);
+          if (url) el.href = url;
+        };
+        wireLink("ctaInstaller", installer);
+        wireLink("ctaStandalone", standalone);
+        wireLink("ctaPortable", portable);
+        wireLink("ctaChecksums", checksums);
+
+        if (metaEl) {
+          const total = assets.reduce(function (sum, a) {
+            return sum + (typeof a.download_count === "number" ? a.download_count : 0);
+          }, 0);
+          const instSize = installer ? formatBytes(installer.size) : "—";
+          metaEl.textContent = live
+            ? "Synced live from GitHub Releases · Installer size: " + instSize + " · Release downloads: " + total.toLocaleString()
+            : "Showing offline release catalog · Click Download or visit GitHub Releases for latest checksums.";
+        }
+      }
+
+      function renderReleases(releases) {
+        const container = document.getElementById("releaseList");
+        if (!container) return;
+        container.replaceChildren();
+
+        releases.forEach(function (rel, index) {
+          const card = document.createElement("article");
+          card.className = "release-card";
+
+          const top = document.createElement("div");
+          top.className = "release-top";
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "release-title";
+
+          const titleLink = document.createElement("a");
+          titleLink.href = safeGitHubUrl(rel.html_url) || RELEASES_WEB;
+          titleLink.textContent = rel.name || rel.tag_name || "Release";
+          titleWrap.appendChild(titleLink);
+
+          if (index === 0) {
+            const latestPill = document.createElement("span");
+            latestPill.className = "pill latest";
+            latestPill.textContent = "Latest";
+            titleWrap.appendChild(latestPill);
+          }
+
+          if (rel.prerelease) {
+            const prePill = document.createElement("span");
+            prePill.className = "pill";
+            prePill.textContent = "Pre-release";
+            titleWrap.appendChild(prePill);
+          }
+
+          const meta = document.createElement("div");
+          meta.className = "release-meta";
+          const totalDownloads = (rel.assets || []).reduce(function (s, a) {
+            return s + (typeof a.download_count === "number" ? a.download_count : 0);
+          }, 0);
+          const dlText = totalDownloads > 0 ? " · " + totalDownloads.toLocaleString() + " downloads" : "";
+          meta.textContent = "Published " + formatDate(rel.published_at) + dlText;
+
+          top.appendChild(titleWrap);
+          top.appendChild(meta);
+          card.appendChild(top);
+
+          const body = document.createElement("p");
+          body.className = "release-summary";
+          body.textContent = (rel.body || "Release binaries and SHA-256 verification sums.").trim();
+          card.appendChild(body);
+
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          if (assets.length > 0) {
+            const wrap = document.createElement("div");
+            wrap.className = "asset-table-wrap";
+            const table = document.createElement("table");
+            table.className = "asset-table";
+
+            const thead = document.createElement("thead");
+            const hr = document.createElement("tr");
+            ["Asset File", "Size", "Downloads", "Direct Link"].forEach(function (label) {
+              const th = document.createElement("th");
+              th.textContent = label;
+              hr.appendChild(th);
+            });
+            thead.appendChild(hr);
+            table.appendChild(thead);
+
+            const tbody = document.createElement("tbody");
+            assets.forEach(function (asset) {
+              const tr = document.createElement("tr");
+
+              const tdName = document.createElement("td");
+              const codeEl = document.createElement("code");
+              codeEl.textContent = asset.name || "asset";
+              tdName.appendChild(codeEl);
+
+              const tdSize = document.createElement("td");
+              tdSize.textContent = formatBytes(asset.size);
+
+              const tdCount = document.createElement("td");
+              tdCount.textContent = typeof asset.download_count === "number" ? asset.download_count.toLocaleString() : "—";
+
+              const tdDl = document.createElement("td");
+              const url = safeGitHubUrl(asset.browser_download_url);
+              if (url) {
+                const a = document.createElement("a");
+                a.className = "btn btn-sm";
+                a.href = url;
+                a.textContent = "Download";
+                tdDl.appendChild(a);
+              } else {
+                tdDl.textContent = "Unavailable";
+              }
+
+              tr.appendChild(tdName);
+              tr.appendChild(tdSize);
+              tr.appendChild(tdCount);
+              tr.appendChild(tdDl);
+              tbody.appendChild(tr);
+            });
+            table.appendChild(tbody);
+            wrap.appendChild(table);
+            card.appendChild(wrap);
+          }
+
+          container.appendChild(card);
+        });
+      }
+
+      async function loadReleases() {
+        const notice = document.getElementById("apiNotice");
+        try {
+          const resp = await fetch(RELEASES_API, {
+            headers: { "Accept": "application/vnd.github+json" }
+          });
+          if (!resp.ok) {
+            throw new Error("GitHub API returned HTTP " + resp.status);
+          }
+          const data = await resp.json();
+          const published = Array.isArray(data) ? data.filter(function (r) { return r && !r.draft; }) : [];
+          if (published.length === 0) {
+            throw new Error("No published releases found via GitHub API yet");
+          }
+          updateHero(published[0], true);
+          renderReleases(published);
+        } catch (err) {
+          if (notice) {
+            notice.textContent = "";
+            const msg = document.createTextNode(
+              "Live GitHub API metadata could not be fetched (" + (err && err.message ? err.message : "rate limit / offline") +
+              "). Displaying cached release catalog — browse or download directly from "
+            );
+            const fallbackLink = document.createElement("a");
+            fallbackLink.href = RELEASES_WEB;
+            fallbackLink.textContent = "GitHub Releases";
+            notice.appendChild(msg);
+            notice.appendChild(fallbackLink);
+            notice.appendChild(document.createTextNode("."));
+            notice.classList.add("visible");
+          }
+          updateHero(FALLBACK_RELEASES[0], false);
+          renderReleases(FALLBACK_RELEASES);
+        }
+      }
+
+      initTheme();
+      initLightbox();
+      loadReleases();
+    })();
+  </script>
+</body>
+</html>
